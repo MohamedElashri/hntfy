@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4.3.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -40,7 +40,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.92.0'
     steps:
-      - uses: actions/checkout@v4.3.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -85,7 +85,7 @@ jobs:
           mkdir -p -- "$assets"
           git archive --format=tar --prefix="hntfy-$version/" HEAD | gzip -n > "$assets/hntfy-$version.tar.gz"
           if [[ ! $version =~ -rc\.[1-9][0-9]*$ ]]; then cp -- install.sh "$assets/install.sh"; fi
-      - uses: actions/upload-artifact@v4.6.2
+      - uses: actions/upload-artifact@v7.0.2
         if: github.ref_type == 'tag' && (matrix.architecture == 'x86_64' || !contains(github.ref_name, '-rc.'))
         with:
           name: hntfy-${{ matrix.architecture }}
