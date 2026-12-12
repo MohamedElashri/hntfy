@@ -6,6 +6,14 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Signing operation
+        type: choice
+        options:
+          - rehearse
+          - renew-channel
+        default: rehearse
 
 permissions:
   contents: read
@@ -27,6 +35,7 @@ jobs:
 
   build:
     needs: verify-actions
+    if: github.event_name != 'workflow_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearse' && github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:
@@ -77,18 +86,95 @@ jobs:
           if [[ $version =~ -rc\.[1-9][0-9]*$ ]]; then exit 0; fi
           bash packaging/build.sh "$version" "$RUNNER_TEMP/hntfy-assets"
       - name: Add source archive and stable installer
-        if: github.ref_type == 'tag' && matrix.architecture == 'x86_64'
+        if: matrix.architecture == 'x86_64' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearse' && github.ref == 'refs/heads/main'))
         shell: bash
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
           assets="$RUNNER_TEMP/hntfy-assets"
           mkdir -p -- "$assets"
           git archive --format=tar --prefix="hntfy-$version/" HEAD | gzip -n > "$assets/hntfy-$version.tar.gz"
           if [[ ! $version =~ -rc\.[1-9][0-9]*$ ]]; then cp -- install.sh "$assets/install.sh"; fi
       - uses: actions/upload-artifact@v7.0.2
-        if: github.ref_type == 'tag' && (matrix.architecture == 'x86_64' || !contains(github.ref_name, '-rc.'))
+        if: (github.ref_type == 'tag' && (matrix.architecture == 'x86_64' || !contains(github.ref_name, '-rc.'))) || (github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearse' && github.ref == 'refs/heads/main')
         with:
           name: hntfy-${{ matrix.architecture }}
           path: ${{ runner.temp }}/hntfy-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign release assets and stable channel
+    needs: [verify-actions, build]
+    if: >-
+      ${{ !cancelled() && github.repository == 'MohamedElashri/hntfy' &&
+          needs.verify-actions.result == 'success' &&
+          ((needs.build.result == 'success' &&
+            ((github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-rc.')) ||
+             (github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearse' && github.ref == 'refs/heads/main'))) ||
+           (github.event_name == 'workflow_dispatch' && inputs.operation == 'renew-channel' && github.ref_type == 'tag')) }}
+    environment: ${{ inputs.operation == 'rehearse' && 'release-rehearsal' || 'release-signing' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Minisign
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+      - uses: actions/download-artifact@v8.0.2
+        if: inputs.operation != 'renew-channel'
+        with:
+          pattern: 'hntfy-{x86_64,aarch64}'
+          merge-multiple: true
+          path: ${{ runner.temp }}/hntfy-signed/release
+      - name: Get the latest published manifest
+        if: inputs.operation == 'renew-channel'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          test "$latest" = "$GITHUB_REF_NAME"
+          release="$RUNNER_TEMP/hntfy-published"
+          gh release download "$latest" --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS --pattern SHA256SUMS.minisig --dir "$release"
+          test "$(sed -n '3p' "$release/SHA256SUMS")" = "# version ${latest#v}"
+      - name: Sign and verify
+        shell: bash
+        env:
+          OPERATION: ${{ inputs.operation }}
+          HNTFY_MINISIGN_SECRET_KEY: ${{ inputs.operation != 'rehearse' && secrets.HNTFY_MINISIGN_SECRET_KEY || '' }}
+        run: |
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          signed="$RUNNER_TEMP/hntfy-signed"
+          public_key=packaging/release.pub
+          if [[ $OPERATION == rehearse ]]; then
+            public_key="$signed/rehearsal.pub"
+            minisign -GW -p "$public_key" -s "$work/key"
+          else
+            : "${HNTFY_MINISIGN_SECRET_KEY:?Missing release-signing environment secret}"
+            printf '%s\n' "$HNTFY_MINISIGN_SECRET_KEY" > "$work/key"
+            unset HNTFY_MINISIGN_SECRET_KEY
+          fi
+
+          if [[ $OPERATION == renew-channel ]]; then
+            release="$RUNNER_TEMP/hntfy-published"
+          else
+            release="$signed/release"
+            version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+            cmp -- install.sh "$release/install.sh"
+            bash packaging/sign-release.sh "$version" "$release" "$work/key" "$public_key"
+          fi
+          bash packaging/sign-channel.sh "$release" "$work/key" "$public_key" "$signed/channel"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ inputs.operation == 'rehearse' && 'hntfy-signing-rehearsal' || inputs.operation == 'renew-channel' && 'hntfy-stable-channel' || 'hntfy-signed-release' }}
+          path: ${{ runner.temp }}/hntfy-signed/
           if-no-files-found: error
           retention-days: 7

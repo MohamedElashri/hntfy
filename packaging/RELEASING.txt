@@ -1,36 +1,46 @@
 Hntfy release process
 =====================
 
-Prepare the matching Cargo.toml and Cargo.lock versions on main. Push an
-annotated tag named vX.Y.Z. GitHub Actions verifies the action lockfile, the
-tag, and the build before uploading both architectures as unsigned artifacts.
-A tag ending in -rc.N builds a source-only candidate.
-
-Keep the password-protected Minisign secret key on the signing machine.
-Distribute the public key through a trusted channel independent of the
-release downloads. Start the first release by establishing that trust anchor.
-
-From the exact tagged checkout, set version, run_id, and keys to the release
-version, the successful tag workflow run, and the absolute key directory.
-Set release_notes to an absolute path for the reviewed release notes.
+Prepare matching Cargo.toml and Cargo.lock versions on main. Rehearse a stable
+version by building and signing both architectures with a disposable key.
 
     repo=MohamedElashri/hntfy
+    gh workflow run release.yml --repo "$repo" --ref main -f operation=rehearse
+
+Push an annotated tag named vX.Y.Z once the release is approved. GitHub Actions
+checks the tag, builds both architectures, and signs the installer, package
+manifest, and stable channel record. The signing key is the
+HNTFY_MINISIGN_SECRET_KEY secret in the tag-only release-signing environment.
+Tags ending in -rc.N produce a source-only candidate.
+
+Distribute packaging/release.pub through a trusted channel independent of the
+release downloads. Verify the signed artifact from the exact tagged checkout.
+Set version and run_id to the release version and successful tag run ID. Set
+release_notes to an absolute path for the reviewed notes.
+
+    repo=MohamedElashri/hntfy
+    public_key="$PWD/packaging/release.pub"
     assets=$(mktemp -d)
-    gh run download "$run_id" --repo "$repo" --name hntfy-x86_64 --dir "$assets"
-    gh run download "$run_id" --repo "$repo" --name hntfy-aarch64 --dir "$assets"
-    cmp install.sh "$assets/install.sh"
-    bash packaging/sign-release.sh "$version" "$assets" \
-      "$keys/hntfy-release.key" "$keys/hntfy-release.pub"
-    gh release create "v$version" --repo "$repo" --verify-tag --draft \
-      --notes-file "$release_notes" "$assets"/install.sh "$assets"/install.sh.minisig \
-      "$assets"/SHA256SUMS "$assets"/SHA256SUMS.minisig "$assets"/hntfy-*
+    gh run download "$run_id" --repo "$repo" --name hntfy-signed-release --dir "$assets"
+    (
+      set -e
+      cd "$assets/release"
+      minisign -Vm install.sh -p "$public_key"
+      minisign -Vm SHA256SUMS -p "$public_key"
+      sha256sum --check --strict SHA256SUMS
+      minisign -Vm ../channel/stable.meta -p "$public_key"
+      digest=$(sha256sum -- SHA256SUMS)
+      test "$(tail -n 1 ../channel/stable.meta)" = "${digest%% *}"
+      gh release create "v$version" --repo "$repo" --verify-tag --draft \
+        --notes-file "$release_notes" install.sh install.sh.minisig SHA256SUMS SHA256SUMS.minisig hntfy-*
+    )
 
-Verify that the run commit matches the tag and both architecture jobs passed
-before signing. Inspect the draft and publish the verified asset set together.
-The stable updater reads its signed, expiring pointer on the updates branch.
-After publication, generate both files in a checkout of that branch:
+Check that the run commit matches the tag. Inspect and publish the draft, then
+commit both signed files from "$assets/channel" together on the updates branch.
+The record expires 30 days after signing.
 
-    bash packaging/sign-channel.sh "$assets" \
-      "$keys/hntfy-release.key" "$keys/hntfy-release.pub" "$updates_checkout"
+To renew the record, run the workflow on the latest published stable tag.
+Download the hntfy-stable-channel artifact, verify stable.meta with the public
+key, and commit its channel files together on the updates branch.
 
-Commit both files together and renew the record before its 30-day expiry.
+    gh workflow run release.yml --repo "$repo" --ref "v$version" -f operation=renew-channel
