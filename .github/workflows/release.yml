@@ -65,10 +65,10 @@ jobs:
       - name: Check and test
         shell: bash
         run: |
+          shellcheck install.sh packaging/*.sh
           cargo fmt --all --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
-          shellcheck install.sh packaging/*.sh
           bash packaging/test-installer.sh
       - name: Build packages
         shell: bash

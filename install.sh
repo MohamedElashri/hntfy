@@ -28,7 +28,9 @@ while (($#)); do
             scope=$1
             ;;
         --public-key|--version|--offline)
-            (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "$1 requires a value."
+            if (($# < 2)) || [[ -z $2 || $2 == --* ]]; then
+                die "$1 requires a value."
+            fi
             case $1 in
                 --public-key) public_key=$2 ;;
                 --version) requested=${2#v} ;;
