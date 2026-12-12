@@ -17,7 +17,7 @@ fixture() {
     local version=$1 release="$scratch/$1"
     local app_id=io.github.melashri.Hntfy
     mkdir -p -- "$release/input"
-    cp -- install.sh "$release/install.sh"
+    cp -- packaging/install.sh "$release/install.sh"
     printf '#!/bin/sh\nprintf "%%s\\n" "Hntfy %s"\n' "$version" > "$release/input/hntfy"
     cp -- "data/$app_id.desktop.in" "$release/input/hntfy.desktop.in"
     cp -- "data/$app_id.service.in" "$release/input/hntfy.service.in"
@@ -53,19 +53,19 @@ if minisign -Vqm "$scratch/changed-installer" -P "$key" -x "$scratch/0.1.0/insta
     exit 1
 fi
 reject 'Release signature verification failed' \
-    bash install.sh --user --public-key "$other_key" --version 0.1.0 --offline "$scratch/0.1.0"
+    bash packaging/install.sh --user --public-key "$other_key" --version 0.1.0 --offline "$scratch/0.1.0"
 cp -- "$scratch/0.1.0/SHA256SUMS" "$scratch/good-manifest"
 printf '\n# changed\n' >> "$scratch/0.1.0/SHA256SUMS"
 reject 'Release signature verification failed' \
-    bash install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
+    bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
 mv -- "$scratch/good-manifest" "$scratch/0.1.0/SHA256SUMS"
 reject 'differs from the requested version' \
-    bash install.sh --user --public-key "$key" --version 1.0.0 --offline "$scratch/0.1.0"
-bash install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
-bash install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
+    bash packaging/install.sh --user --public-key "$key" --version 1.0.0 --offline "$scratch/0.1.0"
+bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
+bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
 [[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.1.0' ]]
 rm -- "$HOME/.local/lib/hntfy/current/hntfy"
-bash install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
+bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
 [[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.1.0' ]]
 desktop-file-validate "$XDG_DATA_HOME/applications/io.github.melashri.Hntfy.desktop"
 grep -Fq "$HOME/.local/lib/hntfy/current/hntfy" "$XDG_DATA_HOME/dbus-1/services/io.github.melashri.Hntfy.service"
@@ -73,16 +73,16 @@ grep -Fq "$HOME/.local/lib/hntfy/current/hntfy" "$XDG_DATA_HOME/dbus-1/services/
 asset="$scratch/0.2.0/hntfy-0.2.0-linux-$arch.tar.gz"
 cp -- "$asset" "$scratch/good-asset"
 printf 'tampered' >> "$asset"
-reject 'Checksum verification failed' bash install.sh --user --public-key "$key" --version 0.2.0 --offline "$scratch/0.2.0"
+reject 'Checksum verification failed' bash packaging/install.sh --user --public-key "$key" --version 0.2.0 --offline "$scratch/0.2.0"
 [[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.1.0' ]]
 mv -- "$scratch/good-asset" "$asset"
 
-bash install.sh --user --public-key "$key" --version 0.2.0 --offline "$scratch/0.2.0"
-reject 'older version' bash install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
+bash packaging/install.sh --user --public-key "$key" --version 0.2.0 --offline "$scratch/0.2.0"
+reject 'older version' bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
 [[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.2.0' ]]
 
 reject 'Offline installs require' \
-    bash install.sh --user --public-key "$key" --offline "$scratch/0.2.0"
+    bash packaging/install.sh --user --public-key "$key" --offline "$scratch/0.2.0"
 
 export HNTFY_TEST_RELEASES="$scratch"
 mkdir -p "$scratch/bin"
@@ -115,12 +115,12 @@ channel="$scratch/channel"
 bash packaging/sign-channel.sh "$scratch/0.2.0" "$scratch/release.key" "$scratch/release.pub" "$channel" >/dev/null
 cp -- "$channel/stable.meta" "$scratch/good-channel"
 cp -- "$channel/stable.meta.minisig" "$scratch/good-channel.minisig"
-# Exercise the bootstrap as it is invoked by the README commands.
-HNTFY_PUBLIC_KEY="$key" bash < bootstrap.sh
-reject 'Installer signature verification failed' env HNTFY_PUBLIC_KEY="$other_key" bash bootstrap.sh
+# Exercise the bootstrap as it is invoked by the README command.
+HNTFY_PUBLIC_KEY="$key" bash < install.sh
+reject 'Installer signature verification failed' env HNTFY_PUBLIC_KEY="$other_key" bash install.sh
 cp -- "$scratch/0.2.0/install.sh" "$scratch/good-installer"
 printf '\n# changed\n' >> "$scratch/0.2.0/install.sh"
-reject 'Installer signature verification failed' env HNTFY_PUBLIC_KEY="$key" bash bootstrap.sh
+reject 'Installer signature verification failed' env HNTFY_PUBLIC_KEY="$key" bash install.sh
 mv -- "$scratch/good-installer" "$scratch/0.2.0/install.sh"
 [[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.2.0' ]]
 
@@ -128,12 +128,12 @@ mv -- "$scratch/good-installer" "$scratch/0.2.0/install.sh"
 now=$(date -u +%s)
 sed -e "5c$((now - 8))" -e "6c$((now - 1))" "$scratch/good-channel" > "$channel/stable.meta"
 minisign -Sm "$channel/stable.meta" -s "$scratch/release.key"
-reject 'record has expired' bash install.sh --user --public-key "$key"
+reject 'record has expired' bash packaging/install.sh --user --public-key "$key"
 sed '7s/./0/g' "$scratch/good-channel" > "$channel/stable.meta"
 minisign -Sm "$channel/stable.meta" -s "$scratch/release.key"
-reject 'differs from the signed stable-channel record' bash install.sh --user --public-key "$key"
+reject 'differs from the signed stable-channel record' bash packaging/install.sh --user --public-key "$key"
 cp -- "$scratch/good-channel" "$channel/stable.meta"
 cp -- "$scratch/good-channel.minisig" "$channel/stable.meta.minisig"
 printf '\n# changed\n' >> "$channel/stable.meta"
-reject 'Stable-channel signature verification failed' bash install.sh --user --public-key "$key"
+reject 'Stable-channel signature verification failed' bash packaging/install.sh --user --public-key "$key"
 printf 'Verified signed installs, repairs, updates, downgrade refusal, and stable-channel freshness.\n'

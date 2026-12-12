@@ -11,7 +11,8 @@ Push an annotated tag named vX.Y.Z once the release is approved. GitHub Actions
 checks the tag, builds both architectures, and signs the installer, package
 manifest, and stable channel record. The signing key is the
 HNTFY_MINISIGN_SECRET_KEY secret in the tag-only release-signing environment.
-Tags ending in -rc.N produce a source-only candidate.
+Tags ending in -rc.N produce a source-only candidate. The root install.sh
+verifies and runs the release asset built from packaging/install.sh.
 
 Distribute packaging/release.pub through a trusted channel independent of the
 release downloads. Verify the signed artifact from the exact tagged checkout.

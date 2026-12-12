@@ -1,23 +1,39 @@
-# Hntfy
+<p align="center">
+  <img src="data/io.github.melashri.Hntfy.png" width="88" height="88" alt="">
+</p>
 
-A notification inbox for Linux and any [ntfy](https://ntfy.sh/) server.
+<h1 align="center">Hntfy</h1>
 
-![Hntfy showing recent notifications](data/screenshot.png)
+<p align="center"><strong>A Linux inbox for your ntfy alerts.</strong></p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="https://github.com/MohamedElashri/hntfy/releases">Releases</a>
+</p>
+
+<p align="center">
+  <img src="data/screenshot.png" width="720" alt="Hntfy’s notification inbox with unread and high-priority filters">
+</p>
+
+Get native desktop notifications from [ntfy.sh](https://ntfy.sh/) or your own server. Search past messages, mute individual topics, and choose the minimum priority that triggers a desktop alert.
 
 ## Install
 
-```sh
-curl --disable --proto '=https' -fsS https://raw.githubusercontent.com/MohamedElashri/hntfy/main/bootstrap.sh | bash
-```
+For x86-64 and ARM64 Linux. Install Minisign with your package manager, then run the installer.
 
 ```sh
-wget --no-config --max-redirect=0 -qO- https://raw.githubusercontent.com/MohamedElashri/hntfy/main/bootstrap.sh | bash
+curl -qfsS https://raw.githubusercontent.com/MohamedElashri/hntfy/main/install.sh | bash
 ```
 
-Install Minisign first. The bootstrap asks for the maintainer’s trusted public key and verifies the installer from the [latest release](https://github.com/MohamedElashri/hntfy/releases/latest). For unattended installs, export `HNTFY_PUBLIC_KEY`. To install system-wide, end either command with `bash -s -- --system`. [Release public key](packaging/release.pub)
+When prompted, paste the second line of your trusted copy of the [release public key](packaging/release.pub). The bootstrap uses it to verify the installer from the latest GitHub release. The command installs for your account. For a system-wide install, replace `bash` with `bash -s -- --system`.
+
+For a direct download, choose a DEB, RPM, Arch Linux package, or tarball from the [latest release](https://github.com/MohamedElashri/hntfy/releases/latest).
 
 ## Quick start
 
-Open Hntfy, press Ctrl+N, and paste your ntfy topic URL.
+Open Hntfy and press <kbd>Ctrl</kbd>+<kbd>N</kbd>. Paste your ntfy topic URL and select **Subscribe**. For a private topic, open **Authentication** and enter your credentials before subscribing. Turn on **Import cached messages** to include earlier messages still held by the server.
 
-[GPL-3.0-only](LICENSE)
+## License
+
+[GNU General Public License v3.0 only](LICENSE)

@@ -74,7 +74,7 @@ jobs:
       - name: Check and test
         shell: bash
         run: |
-          shellcheck bootstrap.sh install.sh packaging/*.sh
+          shellcheck install.sh packaging/*.sh
           cargo fmt --all --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
@@ -93,7 +93,7 @@ jobs:
           assets="$RUNNER_TEMP/hntfy-assets"
           mkdir -p -- "$assets"
           git archive --format=tar --prefix="hntfy-$version/" HEAD | gzip -n > "$assets/hntfy-$version.tar.gz"
-          if [[ ! $version =~ -rc\.[1-9][0-9]*$ ]]; then cp -- install.sh "$assets/install.sh"; fi
+          if [[ ! $version =~ -rc\.[1-9][0-9]*$ ]]; then cp -- packaging/install.sh "$assets/install.sh"; fi
       - uses: actions/upload-artifact@v7.0.2
         if: (github.ref_type == 'tag' && (matrix.architecture == 'x86_64' || !contains(github.ref_name, '-rc.'))) || (github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearse' && github.ref == 'refs/heads/main')
         with:
@@ -168,7 +168,7 @@ jobs:
           else
             release="$signed/release"
             version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
-            cmp -- install.sh "$release/install.sh"
+            cmp -- packaging/install.sh "$release/install.sh"
             bash packaging/sign-release.sh "$version" "$release" "$work/key" "$public_key"
           fi
           bash packaging/sign-channel.sh "$release" "$work/key" "$public_key" "$signed/channel"
