@@ -458,8 +458,8 @@ struct HistoryWarning {
 }
 
 pub enum ReadChange {
-    AlreadyRead,
-    Marked(String),
+    Unchanged,
+    Changed(String),
 }
 
 /// One writer owns the profile across processes, and all async changes use the same queue.
@@ -737,7 +737,7 @@ impl Profile {
         Some((change, subscription.config.clone(), quiet))
     }
 
-    pub fn mark_read(&self, id: &str, message: &str) -> Option<ReadChange> {
+    pub fn set_message_read(&self, id: &str, message: &str, read: bool) -> Option<ReadChange> {
         let mut state = self.state.borrow_mut();
         let sub = state.find_mut(id)?;
         let message = sub
@@ -745,12 +745,12 @@ impl Profile {
             .messages
             .iter_mut()
             .find(|entry| entry.id == message)?;
-        if message.read {
-            return Some(ReadChange::AlreadyRead);
+        if message.read == read {
+            return Some(ReadChange::Unchanged);
         }
-        Arc::make_mut(message).read = true;
+        Arc::make_mut(message).read = read;
         self.dirty.borrow_mut().insert(id.to_owned());
-        Some(ReadChange::Marked(sub.config.notification_id(message)))
+        Some(ReadChange::Changed(sub.config.notification_id(message)))
     }
 
     pub async fn flush_history(&self) -> Result<()> {
@@ -1108,7 +1108,11 @@ mod tests {
         );
         let profile = Profile::new(store.clone());
         profile.open().unwrap();
-        assert!(profile.mark_read("topic-a", "from-v2").is_some());
+        assert!(
+            profile
+                .set_message_read("topic-a", "from-v2", true)
+                .is_some()
+        );
         let context = glib::MainContext::new();
         context
             .with_thread_default(|| context.block_on(profile.flush_history()))

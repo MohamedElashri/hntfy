@@ -11,7 +11,7 @@ use crate::{
     window::View,
 };
 use adw::prelude::*;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use futures_util::lock::Mutex;
 use gio::ApplicationHoldGuard;
 use glib::variant::{StaticVariantType, ToVariant};
@@ -229,6 +229,26 @@ impl App {
         self.action("mark-all-read", None, |app, _| {
             app.ensure_window().mark_all_read()
         });
+        self.action(
+            "set-message-read",
+            Some(<(String, String, bool)>::static_variant_type().as_ref()),
+            |app, value| {
+                if let Some((id, message, read)) =
+                    value.and_then(glib::Variant::get::<(String, String, bool)>)
+                {
+                    app.set_message_read(&id, &message, read);
+                }
+            },
+        );
+        self.action(
+            "set-topic-mute",
+            Some(<(String, bool)>::static_variant_type().as_ref()),
+            |app, value| {
+                if let Some((id, mute)) = value.and_then(glib::Variant::get::<(String, bool)>) {
+                    app.set_topic_mute(id, mute);
+                }
+            },
+        );
         self.action("go-back", None, |app, _| {
             if let Some(view) = app.view() {
                 view.go_back();
@@ -458,6 +478,45 @@ impl App {
         Ok(())
     }
 
+    fn set_topic_mute(self: &Rc<Self>, id: String, mute: bool) {
+        let app = self.clone();
+        let until = mute.then(|| now() + 3600);
+        self.run_operation(async move {
+            let result = app
+                .profile
+                .commit(|manifest| {
+                    let topic = manifest
+                        .subscriptions
+                        .iter_mut()
+                        .find(|topic| topic.id == id)
+                        .context("This subscription was removed.")?;
+                    topic.muted_until = until;
+                    if !mute {
+                        topic.muted = false;
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = result {
+                app.toast(&format!("Could not change topic notifications. {error}"));
+                return false;
+            }
+            if mute && let Some(sub) = app.profile.state().find(&id) {
+                for message in &sub.history.messages {
+                    app.gtk
+                        .withdraw_notification(&sub.config.notification_id(message));
+                }
+            }
+            app.queue_render(&id);
+            app.toast(if mute {
+                "Topic muted for 1 hour"
+            } else {
+                "Topic notifications resumed"
+            });
+            true
+        });
+    }
+
     pub async fn save_settings(&self, settings: Settings) -> Result<()> {
         self.profile
             .commit(|manifest| {
@@ -542,6 +601,7 @@ impl App {
             username,
             credential_id,
             muted: values.muted,
+            muted_until: old.muted_until.filter(|_| values.muted == old.muted),
             preview: values.preview,
             priority: values.priority,
             ..old.clone()
@@ -744,7 +804,8 @@ impl App {
     }
 
     fn receive(self: &Rc<Self>, id: &str, event: &serde_json::Value, source: EventSource) {
-        let Some((change, topic, quiet)) = self.profile.receive(id, event, now(), source) else {
+        let time = now();
+        let Some((change, topic, quiet)) = self.profile.receive(id, event, time, source) else {
             return;
         };
         self.schedule_history(Duration::from_millis(500));
@@ -757,7 +818,11 @@ impl App {
                     self.gtk
                         .withdraw_notification(&topic.notification_id(&evicted));
                 }
-                if !quiet && !topic.muted && !message.read && message.priority >= topic.priority {
+                if !quiet
+                    && !topic.is_muted(time)
+                    && !message.read
+                    && message.priority >= topic.priority
+                {
                     self.notify(&topic, &message);
                 } else if !message.sequence.is_empty() {
                     self.gtk
@@ -803,12 +868,14 @@ impl App {
         )));
     }
 
-    pub fn mark_read(self: &Rc<Self>, id: &str, message: &str) -> bool {
-        match self.profile.mark_read(id, message) {
+    pub fn set_message_read(self: &Rc<Self>, id: &str, message: &str, read: bool) -> bool {
+        match self.profile.set_message_read(id, message, read) {
             None => false,
-            Some(ReadChange::AlreadyRead) => true,
-            Some(ReadChange::Marked(notification_id)) => {
-                self.gtk.withdraw_notification(&notification_id);
+            Some(ReadChange::Unchanged) => true,
+            Some(ReadChange::Changed(notification_id)) => {
+                if read {
+                    self.gtk.withdraw_notification(&notification_id);
+                }
                 self.schedule_history(Duration::from_millis(500));
                 self.queue_render(id);
                 true

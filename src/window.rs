@@ -1,8 +1,8 @@
 use crate::{
     app::App,
     dialogs,
-    inbox::SearchMatches,
-    model::{Message, PRIORITIES, Topic, WebAction, web_link},
+    inbox::{Filters, SearchMatches, TimelineRow, timeline_rows},
+    model::{Message, PRIORITIES, Topic, WebAction, now, web_link},
     subscriptions::Status,
     widgets::*,
 };
@@ -18,17 +18,11 @@ use std::{
 const PAGE: usize = 60;
 const INBOX_ICON: &str = "mail-unread-symbolic";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Filter {
-    All,
-    Unread,
-    High,
-}
-
 struct TopicRow {
     id: String,
     row: gtk::ListBoxRow,
     unread: gtk::Label,
+    icon: gtk::Image,
     disconnected: gtk::Image,
     counts: Cell<SidebarCounts>,
     notice: RefCell<String>,
@@ -57,12 +51,90 @@ struct Entry {
     message: Arc<Message>,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum RowKey {
+    Message(String),
+    Burst(String),
+}
+
+#[derive(Clone)]
+enum RowTarget {
+    Message(String, String),
+    Burst(String),
+}
+
+impl TimelineRow<'_> {
+    fn key(&self) -> RowKey {
+        match self {
+            Self::Message(topic, message) => RowKey::Message(topic.notification_id(message)),
+            Self::Burst { oldest_id, .. } => RowKey::Burst(oldest_id.clone()),
+        }
+    }
+
+    fn target(&self) -> RowTarget {
+        match self {
+            Self::Message(topic, message) => {
+                RowTarget::Message(topic.id.clone(), message.id.clone())
+            }
+            Self::Burst { oldest_id, .. } => RowTarget::Burst(oldest_id.clone()),
+        }
+    }
+
+    fn time(&self) -> i64 {
+        match self {
+            Self::Message(_, message) => message.time,
+            Self::Burst { latest, .. } => latest.time,
+        }
+    }
+
+    fn appearance(&self, show_topic: bool, time: i64) -> RowAppearance {
+        match self {
+            Self::Message(topic, message) => RowAppearance::Message {
+                id: message.id.clone(),
+                read: message.read,
+                topic: topic.label().into(),
+                show_topic,
+                muted: topic.is_muted(time),
+            },
+            Self::Burst {
+                topic,
+                latest,
+                count,
+                unread,
+                expanded,
+                ..
+            } => RowAppearance::Burst {
+                topic: topic.label().into(),
+                time: latest.time,
+                count: *count,
+                unread: *unread,
+                expanded: *expanded,
+            },
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum RowAppearance {
+    Message {
+        id: String,
+        read: bool,
+        topic: String,
+        show_topic: bool,
+        muted: bool,
+    },
+    Burst {
+        topic: String,
+        time: i64,
+        count: usize,
+        unread: usize,
+        expanded: bool,
+    },
+}
+
 struct RenderedRow {
     row: gtk::ListBoxRow,
-    message_id: String,
-    read: bool,
-    topic_label: String,
-    show_topic: bool,
+    appearance: RowAppearance,
 }
 
 pub struct View {
@@ -78,8 +150,6 @@ pub struct View {
     saving_quiet: Cell<bool>,
     filters: gtk::Box,
     topic_settings: gtk::Button,
-    compose: gtk::Button,
-    compact_compose: gtk::Button,
     add_topic: gtk::Button,
     sidebar_toggle: gtk::Button,
     sidebar_close: gtk::Button,
@@ -110,11 +180,13 @@ pub struct View {
     selected: RefCell<Option<String>>,
     opened: RefCell<Option<String>>,
     reader_entry: RefCell<Option<Entry>>,
-    message_keys: RefCell<Vec<(String, String)>>,
-    rendered_rows: RefCell<HashMap<String, RenderedRow>>,
+    row_targets: RefCell<Vec<RowTarget>>,
+    rendered_rows: RefCell<HashMap<RowKey, RenderedRow>>,
+    expanded_bursts: RefCell<HashSet<String>>,
+    mute_timer: RefCell<Option<(i64, glib::SourceId)>>,
     row_dates: RefCell<HashMap<gtk::ListBoxRow, i64>>,
     search_matches: RefCell<SearchMatches>,
-    filter: Cell<Filter>,
+    filter: Cell<Filters>,
     limit: Cell<usize>,
 }
 
@@ -123,14 +195,14 @@ impl View {
         let window = adw::ApplicationWindow::builder()
             .application(&app.gtk)
             .title("Hntfy")
-            .default_width(940)
-            .default_height(680)
-            .width_request(360)
-            .height_request(420)
+            .default_width(720)
+            .default_height(540)
+            .width_request(350)
+            .height_request(360)
             .build();
         let split = adw::OverlaySplitView::builder()
-            .min_sidebar_width(190.0)
-            .max_sidebar_width(220.0)
+            .min_sidebar_width(170.0)
+            .max_sidebar_width(200.0)
             .sidebar_width_fraction(0.23)
             .enable_hide_gesture(true)
             .build();
@@ -208,16 +280,9 @@ impl View {
         );
         header.pack_start(&sidebar_toggle);
         header.pack_start(&back);
-        let compose = text_button("document-send-symbolic", "Publish", Some("app.publish"));
-        compose.set_tooltip_text(Some("Publish message (Ctrl+P)"));
-        let compact_compose = icon_button(
-            "document-send-symbolic",
-            "Publish message (Ctrl+P)",
-            Some("app.publish"),
-        );
-        compact_compose.set_visible(false);
         let menu = gio::Menu::new();
         for (title, action) in [
+            ("Publish", "app.publish"),
             ("Preferences", "app.preferences"),
             ("Test notification", "app.test-notification"),
             ("Quit", "app.quit"),
@@ -232,8 +297,6 @@ impl View {
                 .css_classes(["flat"])
                 .build(),
         );
-        header.pack_end(&compose);
-        header.pack_end(&compact_compose);
         let quiet = gtk::ToggleButton::builder()
             .icon_name("notifications-disabled-symbolic")
             .css_classes(["flat"])
@@ -266,24 +329,12 @@ impl View {
             .build();
         search_bar.connect_entry(&search);
         feed.append(&search_bar);
-        let filters = row(0);
+        let filters = row(4);
         filters.set_halign(gtk::Align::Start);
-        filters.add_css_class("linked");
-        let all = gtk::ToggleButton::builder()
-            .label("All")
-            .active(true)
-            .build();
-        let unread = gtk::ToggleButton::builder()
-            .label("Unread")
-            .group(&all)
-            .build();
-        let high = gtk::ToggleButton::builder()
-            .label("High priority")
-            .group(&all)
-            .build();
-        for button in [&all, &unread, &high] {
-            filters.append(button);
-        }
+        let unread = gtk::ToggleButton::builder().label("Unread").build();
+        let high = gtk::ToggleButton::builder().label("High priority").build();
+        filters.append(&unread);
+        filters.append(&high);
         controls.append(&filters);
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
@@ -399,8 +450,6 @@ impl View {
             saving_quiet: Cell::default(),
             filters,
             topic_settings,
-            compose,
-            compact_compose,
             add_topic,
             sidebar_toggle,
             sidebar_close,
@@ -431,25 +480,25 @@ impl View {
             selected: RefCell::default(),
             opened: RefCell::default(),
             reader_entry: RefCell::default(),
-            message_keys: RefCell::default(),
+            row_targets: RefCell::default(),
             rendered_rows: RefCell::default(),
+            expanded_bursts: RefCell::default(),
+            mute_timer: RefCell::default(),
             row_dates: RefCell::default(),
             search_matches: RefCell::default(),
-            filter: Cell::new(Filter::All),
+            filter: Cell::default(),
             limit: Cell::new(PAGE),
         });
-        view.connect(
-            reconnect,
-            [
-                (all, Filter::All),
-                (unread, Filter::Unread),
-                (high, Filter::High),
-            ],
-        );
+        view.connect(reconnect, unread, high);
         view
     }
 
-    fn connect(self: &Rc<Self>, reconnect: gtk::Button, filters: [(gtk::ToggleButton, Filter); 3]) {
+    fn connect(
+        self: &Rc<Self>,
+        reconnect: gtk::Button,
+        unread: gtk::ToggleButton,
+        high: gtk::ToggleButton,
+    ) {
         let weak = Rc::downgrade(self);
         self.inbox_list.connect_row_activated(move |_, _| {
             if let Some(view) = weak.upgrade() {
@@ -491,13 +540,19 @@ impl View {
                 view.reset_results();
             }
         });
-        for (button, filter) in filters {
+        for (button, change_filter) in [
+            (
+                unread,
+                (|f: &mut Filters, active| f.unread = active) as fn(&mut Filters, bool),
+            ),
+            (high, |f: &mut Filters, active| f.high = active),
+        ] {
             let weak = Rc::downgrade(self);
             button.connect_toggled(move |button| {
-                if button.is_active()
-                    && let Some(view) = weak.upgrade()
-                {
-                    view.filter.set(filter);
+                if let Some(view) = weak.upgrade() {
+                    let mut filters = view.filter.get();
+                    change_filter(&mut filters, button.is_active());
+                    view.filter.set(filters);
                     view.reset_results();
                 }
             });
@@ -560,13 +615,11 @@ impl View {
             });
 
         let narrow = adw::Breakpoint::new(
-            adw::BreakpointCondition::parse("max-width: 620sp").expect("valid breakpoint"),
+            adw::BreakpointCondition::parse("max-width: 760sp").expect("valid breakpoint"),
         );
         narrow.add_setter(&self.split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&self.split, "show-sidebar", Some(&false.to_value()));
         narrow.add_setter(&self.sidebar_close, "visible", Some(&true.to_value()));
-        narrow.add_setter(&self.compose, "visible", Some(&false.to_value()));
-        narrow.add_setter(&self.compact_compose, "visible", Some(&true.to_value()));
         self.window.add_breakpoint(narrow);
     }
 
@@ -647,6 +700,7 @@ impl View {
 
     fn reset_results(&self) {
         self.limit.set(PAGE);
+        self.expanded_bursts.borrow_mut().clear();
         self.render_inbox();
         self.message_scroll.vadjustment().set_value(0.0);
     }
@@ -669,14 +723,8 @@ impl View {
                 let widget = gtk::ListBoxRow::new();
                 let content = row(9);
                 content.add_css_class("nav-row");
-                content.append(&image(
-                    if topic.muted {
-                        "notifications-disabled-symbolic"
-                    } else {
-                        "folder-symbolic"
-                    },
-                    16,
-                ));
+                let icon = image("folder-symbolic", 16);
+                content.append(&icon);
                 let details = column(2);
                 details.set_hexpand(true);
                 details.append(&compact_label(topic.label(), &[]));
@@ -697,6 +745,7 @@ impl View {
                     id: topic.id.clone(),
                     row: widget,
                     unread,
+                    icon,
                     disconnected,
                     counts: Cell::default(),
                     notice: RefCell::default(),
@@ -705,8 +754,13 @@ impl View {
             .collect();
         self.add_topic
             .set_sensitive(!app.starting() && app.profile.error().is_none());
-        self.compose.set_sensitive(!rows.is_empty());
-        self.compact_compose.set_sensitive(!rows.is_empty());
+        if let Some(action) = app
+            .gtk
+            .lookup_action("publish")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(!rows.is_empty());
+        }
         self.topic_rows.replace(rows);
         self.sidebar_counts.set(SidebarCounts::default());
         self.select_row();
@@ -725,6 +779,7 @@ impl View {
         let rows = self.topic_rows.borrow();
         let state = app.profile.state();
         let mut totals = self.sidebar_counts.get();
+        let time = now();
         for id in ids {
             let Some(index) = state.index(id) else {
                 continue;
@@ -733,6 +788,12 @@ impl View {
                 continue;
             };
             let sub = &state.subscriptions[index];
+            let muted = sub.config.is_muted(time);
+            row.icon.set_icon_name(Some(if muted {
+                "notifications-disabled-symbolic"
+            } else {
+                "folder-symbolic"
+            }));
             let status = app.subscriptions.status(id);
             let connection = status.as_ref().map_or("Offline", Status::description);
             let error = matches!(status, Some(Status::Error(_) | Status::Retrying(_)));
@@ -785,6 +846,7 @@ impl View {
             row.disconnected.set_visible(error || warning);
             row.row.set_tooltip_text(Some(
                 &std::iter::once(connection)
+                    .chain(muted.then_some("Topic muted"))
                     .chain(notices.iter().map(String::as_str))
                     .collect::<Vec<_>>()
                     .join("\n"),
@@ -917,6 +979,16 @@ impl View {
         );
         let searching = search.active();
         let filter = self.filter.get();
+        let group = selected.is_none() && !searching && !filter.high;
+        let time = now();
+        self.schedule_mute_refresh(
+            state
+                .subscriptions
+                .iter()
+                .filter_map(|sub| sub.config.muted_until.filter(|until| *until > time))
+                .min(),
+            time,
+        );
         let mut entries = Vec::new();
         let mut results = Vec::new();
         let mut requests = Vec::new();
@@ -929,9 +1001,7 @@ impl View {
             for message in &sub.history.messages {
                 let index = entries.len();
                 entries.push((&sub.config, message));
-                if (filter == Filter::Unread && message.read)
-                    || (filter == Filter::High && message.priority < 4)
-                {
+                if !filter.matches(message) {
                     continue;
                 }
                 if searching && message.body_preview.is_some() {
@@ -945,7 +1015,7 @@ impl View {
         }
         drop(search);
         let limit = self.limit.get();
-        let has_more = results.len() > limit;
+        let has_more = !group && results.len() > limit;
         if has_more {
             results.select_nth_unstable_by_key(limit, |(order, _, _)| *order);
             results.truncate(limit);
@@ -999,9 +1069,11 @@ impl View {
                     "No matching messages",
                     "Try a different search or change the filter.",
                 )
-            } else if !entries.is_empty() && filter == Filter::High {
+            } else if !entries.is_empty() && filter.unread && filter.high {
+                ("No unread high-priority messages", "")
+            } else if !entries.is_empty() && filter.high {
                 ("No high-priority messages", "")
-            } else if !entries.is_empty() && filter == Filter::Unread {
+            } else if !entries.is_empty() && filter.unread {
                 ("No unread messages", "")
             } else {
                 ("No messages", "")
@@ -1019,9 +1091,41 @@ impl View {
                 .into_iter()
                 .map(|(_, topic, message)| (topic, message.as_ref()))
                 .collect();
-            self.render_results(&results, opened.as_deref(), selected.is_none(), has_more);
+            let (rows, grouped_more) =
+                timeline_rows(&results, group, limit, &self.expanded_bursts.borrow());
+            self.render_results(
+                &rows,
+                opened.as_deref(),
+                selected.is_none(),
+                has_more || grouped_more,
+            );
             self.pages.set_visible_child_name("messages");
         }
+    }
+
+    fn schedule_mute_refresh(&self, deadline: Option<i64>, time: i64) {
+        let mut timer = self.mute_timer.borrow_mut();
+        if timer.as_ref().map(|(until, _)| *until) == deadline {
+            return;
+        }
+        if let Some((_, source)) = timer.take() {
+            source.remove();
+        }
+        let Some(deadline) = deadline else { return };
+        let Some(view) = self.app.upgrade().and_then(|app| app.view()) else {
+            return;
+        };
+        let weak = Rc::downgrade(&view);
+        // Recheck long deadlines after a clock adjustment or a suspended session.
+        let delay = deadline.saturating_sub(time).clamp(1, 3600) as u32;
+        let source = glib::timeout_add_seconds_local_once(delay, move || {
+            if let Some(view) = weak.upgrade() {
+                view.mute_timer.take();
+                view.render_status();
+                view.render_inbox();
+            }
+        });
+        timer.replace((deadline, source));
     }
 
     fn set_day_heading(&self, row: &gtk::ListBoxRow, previous: Option<&gtk::ListBoxRow>) {
@@ -1059,7 +1163,7 @@ impl View {
 
     fn render_results(
         &self,
-        entries: &[(&Topic, &Message)],
+        entries: &[TimelineRow<'_>],
         opened: Option<&str>,
         show_topic: bool,
         has_more: bool,
@@ -1085,64 +1189,63 @@ impl View {
                 .find(|(_, entry)| &entry.row == row)
                 .map(|(key, _)| key.clone())
         });
-        let desired: Vec<_> = entries
-            .iter()
-            .map(|(topic, message)| topic.notification_id(message))
-            .collect();
-        let visible: HashSet<_> = desired.iter().map(String::as_str).collect();
+        let desired: Vec<_> = entries.iter().map(TimelineRow::key).collect();
+        let visible: HashSet<_> = desired.iter().cloned().collect();
         cached.retain(|key, entry| {
-            let keep = visible.contains(key.as_str());
+            let keep = visible.contains(key);
             if !keep {
                 self.messages.remove(&entry.row);
                 self.row_dates.borrow_mut().remove(&entry.row);
             }
             keep
         });
-        let mut keys = self.message_keys.borrow_mut();
-        keys.clear();
+        let mut targets = self.row_targets.borrow_mut();
+        targets.clear();
+        let time = now();
         let mut opened_row = None;
         let mut focus_row = None;
-        for (index, ((topic, message), key)) in entries.iter().zip(desired).enumerate() {
-            let needs_row = cached.get(&key).is_none_or(|entry| {
-                entry.message_id != message.id
-                    || entry.read != message.read
-                    || entry.topic_label != topic.label()
-                    || entry.show_topic != show_topic
-            });
-            if needs_row {
+        for (index, (item, key)) in entries.iter().zip(desired).enumerate() {
+            let appearance = item.appearance(show_topic, time);
+            if cached
+                .get(&key)
+                .is_none_or(|entry| entry.appearance != appearance)
+            {
                 if let Some(old) = cached.remove(&key) {
                     self.messages.remove(&old.row);
                     self.row_dates.borrow_mut().remove(&old.row);
                 }
-                let row = message_row(topic, message, show_topic);
-                self.row_dates
-                    .borrow_mut()
-                    .insert(row.clone(), message.time);
+                let row = match item {
+                    TimelineRow::Message(topic, message) => {
+                        message_row(topic, message, show_topic, time)
+                    }
+                    TimelineRow::Burst {
+                        topic,
+                        count,
+                        unread,
+                        expanded,
+                        ..
+                    } => burst_row(topic, *count, *unread, *expanded),
+                };
+                self.row_dates.borrow_mut().insert(row.clone(), item.time());
                 self.messages.insert(&row, index as i32);
-                cached.insert(
-                    key.clone(),
-                    RenderedRow {
-                        row,
-                        message_id: message.id.clone(),
-                        read: message.read,
-                        topic_label: topic.label().into(),
-                        show_topic,
-                    },
-                );
+                cached.insert(key.clone(), RenderedRow { row, appearance });
             }
-            let entry = cached.get_mut(&key).expect("the visible row is cached");
+            let entry = cached.get(&key).expect("the visible row is cached");
             if entry.row.index() != index as i32 {
                 self.messages.remove(&entry.row);
                 self.messages.insert(&entry.row, index as i32);
             }
-            if opened == Some(key.as_str()) {
+            if matches!(&key, RowKey::Message(id) if opened == Some(id.as_str())) {
                 opened_row = Some(entry.row.clone());
             }
             if focused_key.as_ref() == Some(&key) {
                 focus_row = Some(entry.row.clone());
             }
-            keys.push((topic.id.clone(), message.id.clone()));
+            targets.push(item.target());
         }
+        self.expanded_bursts
+            .borrow_mut()
+            .retain(|id| visible.contains(&RowKey::Burst(id.clone())));
         if self.messages.selected_row() != opened_row {
             self.messages.select_row(opened_row.as_ref());
         }
@@ -1252,33 +1355,14 @@ impl View {
             wrap(&truncated);
             self.reader_contents.append(&truncated);
         }
-        let mut actions = message.actions.clone();
-        if !message.click.is_empty() {
-            actions.push(WebAction {
-                label: "Open message link".into(),
-                url: message.click.clone(),
-            });
-        }
-        if !message.attachment.is_empty() {
-            actions.push(WebAction {
-                label: if message.attachment_name.is_empty() {
-                    "Open attachment".into()
-                } else {
-                    message.attachment_name.clone()
-                },
-                url: message.attachment.clone(),
-            });
-        }
-        if !actions.is_empty() {
+        let mut actions = message_links(&message).peekable();
+        if actions.peek().is_some() {
             let buttons = column(8);
             buttons.add_css_class("reader-actions");
             for action in actions {
-                let Some(url) = web_link(&action.url) else {
-                    continue;
-                };
                 let button =
                     text_button("insert-link-symbolic", &action.label, Some("app.open-link"));
-                button.set_action_target_value(Some(&url.to_variant()));
+                button.set_action_target_value(Some(&action.url.to_variant()));
                 button.set_halign(gtk::Align::Start);
                 buttons.append(&button);
             }
@@ -1288,9 +1372,22 @@ impl View {
     }
 
     fn open_row(&self, index: usize) {
-        let key = self.message_keys.borrow().get(index).cloned();
-        if let Some((id, message)) = key {
-            self.show_message(&id, &message);
+        let target = self.row_targets.borrow().get(index).cloned();
+        match target {
+            Some(RowTarget::Message(id, message)) => self.show_message(&id, &message),
+            Some(RowTarget::Burst(id)) => {
+                {
+                    let mut expanded = self.expanded_bursts.borrow_mut();
+                    if !expanded.remove(&id) {
+                        expanded.insert(id.clone());
+                    }
+                }
+                self.render_inbox();
+                if let Some(entry) = self.rendered_rows.borrow().get(&RowKey::Burst(id)) {
+                    entry.row.grab_focus();
+                }
+            }
+            None => (),
         }
     }
 
@@ -1298,7 +1395,7 @@ impl View {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        if !app.mark_read(id, message) {
+        if !app.set_message_read(id, message, true) {
             return;
         }
         if self
@@ -1331,7 +1428,7 @@ impl View {
         }
         if let Some(key) = self.opened.take() {
             self.render_inbox();
-            if let Some(row) = self.rendered_rows.borrow().get(&key) {
+            if let Some(row) = self.rendered_rows.borrow().get(&RowKey::Message(key)) {
                 row.row.grab_focus();
             } else {
                 self.search_button.grab_focus();
@@ -1359,7 +1456,7 @@ impl View {
             })
             .collect();
         for (id, message) in keys {
-            app.mark_read(&id, &message);
+            app.set_message_read(&id, &message, true);
         }
         self.render_inbox();
     }
@@ -1385,6 +1482,45 @@ impl View {
         self.content
             .set_visible_child_name(if details { "details" } else { "timeline" });
     }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if let Some((_, source)) = self.mute_timer.get_mut().take() {
+            source.remove();
+        }
+    }
+}
+
+fn burst_row(topic: &Topic, count: usize, unread: usize, expanded: bool) -> gtk::ListBoxRow {
+    let content = row(8);
+    content.add_css_class("message-row");
+    content.add_css_class("burst-row");
+    content.append(&image(
+        if expanded {
+            "pan-down-symbolic"
+        } else {
+            "pan-end-symbolic"
+        },
+        14,
+    ));
+    let title = compact_label(&format!("{} · {count} alerts", topic.label()), &["heading"]);
+    title.set_hexpand(true);
+    content.append(&title);
+    if unread > 0 {
+        content.append(&label(
+            &format!("{unread} unread"),
+            &["caption", "dim-label"],
+        ));
+    }
+    let row = gtk::ListBoxRow::builder().child(&content).build();
+    row.set_tooltip_text(Some(&format!(
+        "{} alerts from {}",
+        if expanded { "Collapse" } else { "Expand" },
+        topic.server_label()
+    )));
+    row.update_state(&[gtk::accessible::State::Expanded(Some(expanded))]);
+    row
 }
 
 fn navigation_list() -> gtk::ListBox {
@@ -1414,8 +1550,31 @@ fn day_label(date: &glib::DateTime, today: &glib::DateTime, yesterday: &glib::Da
     .unwrap_or_default()
 }
 
-fn message_row(topic: &Topic, message: &Message, show_topic: bool) -> gtk::ListBoxRow {
-    let content = row(12);
+fn message_links(message: &Message) -> impl Iterator<Item = WebAction> + '_ {
+    message
+        .actions
+        .iter()
+        .cloned()
+        .chain((!message.click.is_empty()).then(|| WebAction {
+            label: "Open link".into(),
+            url: message.click.clone(),
+        }))
+        .chain((!message.attachment.is_empty()).then(|| WebAction {
+            label: if message.attachment_name.is_empty() {
+                "Open attachment".into()
+            } else {
+                message.attachment_name.clone()
+            },
+            url: message.attachment.clone(),
+        }))
+        .filter_map(|mut action| {
+            action.url = web_link(&action.url)?;
+            Some(action)
+        })
+}
+
+fn message_row(topic: &Topic, message: &Message, show_topic: bool, time: i64) -> gtk::ListBoxRow {
+    let content = row(7);
     content.add_css_class("message-row");
     let marker = image("media-record-symbolic", 8);
     marker.set_valign(gtk::Align::Start);
@@ -1426,7 +1585,7 @@ fn message_row(topic: &Topic, message: &Message, show_topic: bool) -> gtk::ListB
     }
     content.append(&marker);
 
-    let lines = column(4);
+    let lines = column(1);
     lines.set_hexpand(true);
     let subject = message
         .title
@@ -1480,6 +1639,57 @@ fn message_row(topic: &Topic, message: &Message, show_topic: bool) -> gtk::ListB
         lines.append(&metadata);
     }
     content.append(&lines);
+    if let Some(action) = message_links(message).next() {
+        let caption = compact_label(&action.label, &["caption"]);
+        caption.set_max_width_chars(15);
+        let button = gtk::Button::builder()
+            .child(&caption)
+            .valign(gtk::Align::Center)
+            .tooltip_text(&action.label)
+            .action_name("app.open-link")
+            .build();
+        button.set_action_target_value(Some(&action.url.to_variant()));
+        button.update_property(&[gtk::accessible::Property::Label(&action.label)]);
+        content.append(&button);
+    }
+
+    let menu = gio::Menu::new();
+    let read = gio::MenuItem::new(
+        Some(if message.read {
+            "Mark unread"
+        } else {
+            "Mark read"
+        }),
+        None,
+    );
+    read.set_action_and_target_value(
+        Some("app.set-message-read"),
+        Some(&(&topic.id, &message.id, !message.read).to_variant()),
+    );
+    menu.append_item(&read);
+    let muted = topic.is_muted(time);
+    let mute = gio::MenuItem::new(
+        Some(if muted {
+            "Unmute topic"
+        } else {
+            "Mute topic for 1 hour"
+        }),
+        None,
+    );
+    mute.set_action_and_target_value(
+        Some("app.set-topic-mute"),
+        Some(&(&topic.id, !muted).to_variant()),
+    );
+    menu.append_item(&mute);
+    let more = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("Notification actions")
+        .menu_model(&menu)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    more.update_property(&[gtk::accessible::Property::Label("Notification actions")]);
+    content.append(&more);
     gtk::ListBoxRow::builder().child(&content).build()
 }
 

@@ -66,6 +66,8 @@ pub struct Topic {
     pub username: String,
     pub credential_id: Option<String>,
     pub muted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_until: Option<i64>,
     pub preview: bool,
     pub priority: u8,
     pub created: i64,
@@ -83,6 +85,7 @@ impl Default for Topic {
             username: String::new(),
             credential_id: None,
             muted: false,
+            muted_until: None,
             preview: true,
             priority: 1,
             created: 0,
@@ -92,6 +95,10 @@ impl Default for Topic {
 }
 
 impl Topic {
+    pub fn is_muted(&self, time: i64) -> bool {
+        self.muted || self.muted_until.is_some_and(|until| until > time)
+    }
+
     pub fn label(&self) -> &str {
         if self.name.is_empty() {
             &self.topic
