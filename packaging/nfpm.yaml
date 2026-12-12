@@ -1,0 +1,72 @@
+name: hntfy
+arch: "${HNTFY_ARCH}"
+version: "${HNTFY_VERSION}"
+release: "1"
+section: net
+priority: optional
+maintainer: Hntfy maintainers
+description: Native Linux client for ntfy notifications
+homepage: https://github.com/MohamedElashri/hntfy
+license: GPL-3.0-only
+contents:
+  - src: "${HNTFY_STAGE}/usr/bin/hntfy"
+    dst: /usr/bin/hntfy
+    expand: true
+    file_info:
+      mode: 0755
+  - src: "${HNTFY_STAGE}/usr/share/applications/${HNTFY_APP_ID}.desktop"
+    dst: /usr/share/applications/${HNTFY_APP_ID}.desktop
+    expand: true
+    file_info:
+      mode: 0644
+  - src: "${HNTFY_STAGE}/usr/share/dbus-1/services/${HNTFY_APP_ID}.service"
+    dst: /usr/share/dbus-1/services/${HNTFY_APP_ID}.service
+    expand: true
+    file_info:
+      mode: 0644
+  - src: "${HNTFY_STAGE}/usr/share/icons/hicolor/256x256/apps/${HNTFY_APP_ID}.png"
+    dst: /usr/share/icons/hicolor/256x256/apps/${HNTFY_APP_ID}.png
+    expand: true
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/hntfy/LICENSE
+    file_info:
+      mode: 0644
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.39)
+      - libgcc-s1
+      - libglib2.0-0t64 (>= 2.80)
+      - libgtk-4-1 (>= 4.10)
+      - libadwaita-1-0 (>= 1.5)
+      - libsoup-3.0-0
+      - libsecret-1-0 (>= 0.19)
+      - libsqlite3-0
+      - glib-networking
+      - hicolor-icon-theme
+  rpm:
+    depends:
+      - glibc >= 2.39
+      - libgcc
+      - glib2 >= 2.80
+      - gtk4 >= 4.10
+      - libadwaita >= 1.5
+      - libsoup3
+      - libsecret >= 0.19
+      - sqlite-libs
+      - glib-networking
+      - hicolor-icon-theme
+  archlinux:
+    depends:
+      - glibc>=2.39
+      - gcc-libs
+      - glib2>=2.80
+      - gtk4>=4.10
+      - libadwaita>=1.5
+      - libsoup3
+      - libsecret>=0.19
+      - sqlite
+      - glib-networking
+      - hicolor-icon-theme

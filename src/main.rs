@@ -1,0 +1,30 @@
+mod app;
+mod async_io;
+mod dialogs;
+mod history_db;
+mod inbox;
+mod model;
+mod secrets;
+mod store;
+mod subscriptions;
+mod transport;
+mod widgets;
+mod window;
+
+use gio::prelude::*;
+
+fn main() -> glib::ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--version") && args.next().is_none() {
+        println!("Hntfy {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
+    let app = app::App::new();
+    let status = app.gtk.run();
+    if std::env::args_os().skip(1).any(|arg| arg == "--background") && app.profile.error().is_some()
+    {
+        glib::ExitCode::FAILURE
+    } else {
+        status
+    }
+}

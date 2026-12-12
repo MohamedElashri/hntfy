@@ -1,0 +1,94 @@
+name: Linux release assets
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-actions:
+    name: Verify action dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: MohamedElashri/sanad@v1.1.0
+        with:
+          mode: check
+          base: ${{ github.event.pull_request.base.sha }}
+
+  build:
+    needs: verify-actions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            architecture: x86_64
+          - runner: ubuntu-24.04-arm
+            architecture: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+    steps:
+      - uses: actions/checkout@v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          test "$GITHUB_REF_NAME" = "v$version"
+          test "$(git cat-file -t "$GITHUB_REF")" = tag
+          git merge-base --is-ancestor HEAD origin/main
+      - name: Install build tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libgtk-4-dev libadwaita-1-dev libsoup-3.0-dev libsecret-1-dev libsqlite3-dev \
+            desktop-file-utils minisign shellcheck
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.45.2
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Check and test
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          shellcheck install.sh packaging/*.sh
+          bash packaging/test-installer.sh
+      - name: Build packages
+        shell: bash
+        run: |
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          if [[ $version =~ -rc\.[1-9][0-9]*$ ]]; then exit 0; fi
+          bash packaging/build.sh "$version" "$RUNNER_TEMP/hntfy-assets"
+      - name: Add source archive and stable installer
+        if: github.ref_type == 'tag' && matrix.architecture == 'x86_64'
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          assets="$RUNNER_TEMP/hntfy-assets"
+          mkdir -p -- "$assets"
+          git archive --format=tar --prefix="hntfy-$version/" HEAD | gzip -n > "$assets/hntfy-$version.tar.gz"
+          if [[ ! $version =~ -rc\.[1-9][0-9]*$ ]]; then cp -- install.sh "$assets/install.sh"; fi
+      - uses: actions/upload-artifact@v4.6.2
+        if: github.ref_type == 'tag' && (matrix.architecture == 'x86_64' || !contains(github.ref_name, '-rc.'))
+        with:
+          name: hntfy-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/hntfy-assets/
+          if-no-files-found: error
+          retention-days: 7

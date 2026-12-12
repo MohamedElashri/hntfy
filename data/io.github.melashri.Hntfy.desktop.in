@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hntfy
+Comment=Receive and publish ntfy notifications
+Exec="@BINDIR@/hntfy"
+Icon=io.github.melashri.Hntfy
+Terminal=false
+Categories=Network;
+Keywords=ntfy;notifications;push;topics;
+DBusActivatable=true

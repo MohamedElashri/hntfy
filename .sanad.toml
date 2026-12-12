@@ -1,0 +1,19 @@
+version = 1
+
+[trust]
+  require_approval = false
+
+[native]
+  enabled = true
+
+[update]
+  tag_prefix = ""
+  level = "minor"
+  constraint = ""
+
+[observation]
+  minimum_age = ""
+
+[publisher]
+
+[actions]
