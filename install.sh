@@ -3,6 +3,8 @@ set -euo pipefail
 export LC_ALL=C
 umask 077
 
+readonly release_public_key='RWQfHb/zkwfCPDasCbTddygDpgyb/S78cC0zbRc/LKXxLHoEh6vrzCKy'
+
 die() { printf 'Hntfy: %s\n' "$*" >&2; exit 1; }
 
 download() {
@@ -39,17 +41,13 @@ download() {
 }
 
 main() {
-    local scope=${1:---user} key=${HNTFY_PUBLIC_KEY:-}
+    local scope=${1:---user} key=${HNTFY_PUBLIC_KEY:-$release_public_key}
     local releases=https://github.com/MohamedElashri/hntfy/releases/latest/download
     if (($# > 1)) || [[ $scope != --user && $scope != --system ]]; then
         die 'Usage: install.sh [--user | --system]'
     fi
     ((EUID != 0)) || die 'Run the bootstrap as your desktop user. It requests sudo for --system.'
     command -v minisign >/dev/null || die 'Install Minisign with your package manager first.'
-    if [[ -z $key && -t 2 ]]; then
-        printf 'Trusted Hntfy Minisign public key: ' >&2
-        IFS= read -r key </dev/tty || die 'Set HNTFY_PUBLIC_KEY to the trusted release key.'
-    fi
     [[ $key =~ ^[A-Za-z0-9+/]{55}[A-Za-z0-9+/=]$ ]] ||
         die 'Set HNTFY_PUBLIC_KEY to the trusted Minisign public-key string.'
     work=$(mktemp -d)

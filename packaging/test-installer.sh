@@ -2,6 +2,12 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+pinned_key=$(sed -n "s/^readonly release_public_key='\([^']*\)'$/\1/p" install.sh)
+if [[ $pinned_key != "$(tail -n 1 packaging/release.pub)" ]]; then
+    echo 'The public installer key does not match packaging/release.pub.' >&2
+    exit 1
+fi
+
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export HOME="$scratch/desktop user"
@@ -115,7 +121,9 @@ channel="$scratch/channel"
 bash packaging/sign-channel.sh "$scratch/0.2.0" "$scratch/release.key" "$scratch/release.pub" "$channel" >/dev/null
 cp -- "$channel/stable.meta" "$scratch/good-channel"
 cp -- "$channel/stable.meta.minisig" "$scratch/good-channel.minisig"
-# Exercise the bootstrap as it is invoked by the README command.
+# The official key is the default. The fixtures use a separate signing key.
+reject 'Installer signature verification failed' env -u HNTFY_PUBLIC_KEY bash install.sh
+# Exercise the installer as it is invoked by the README command.
 HNTFY_PUBLIC_KEY="$key" bash < install.sh
 reject 'Installer signature verification failed' env HNTFY_PUBLIC_KEY="$other_key" bash install.sh
 cp -- "$scratch/0.2.0/install.sh" "$scratch/good-installer"

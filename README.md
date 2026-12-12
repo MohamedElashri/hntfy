@@ -26,7 +26,7 @@ For x86-64 and ARM64 Linux. Install Minisign with your package manager, then run
 curl -qfsS https://raw.githubusercontent.com/MohamedElashri/hntfy/main/install.sh | bash
 ```
 
-When prompted, paste the second line of your trusted copy of the [release public key](packaging/release.pub). The bootstrap uses it to verify the installer from the latest GitHub release. The command installs for your account. For a system-wide install, replace `bash` with `bash -s -- --system`.
+The installer verifies the latest GitHub release and installs Hntfy for your account. For a system-wide install, replace `bash` with `bash -s -- --system`.
 
 For a direct download, choose a DEB, RPM, Arch Linux package, or tarball from the [latest release](https://github.com/MohamedElashri/hntfy/releases/latest).
 
