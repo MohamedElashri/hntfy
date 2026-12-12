@@ -18,6 +18,13 @@
     color: @view_fg_color;
 }
 
+.notification-header button.flat,
+.notification-header menubutton.flat button {
+    min-width: 22px;
+    padding-left: 3px;
+    padding-right: 3px;
+}
+
 .feed-controls {
     padding: 6px 10px 3px;
 }

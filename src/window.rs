@@ -271,7 +271,10 @@ impl View {
             .top_bar_style(adw::ToolbarStyle::Flat)
             .build();
         let heading = adw::WindowTitle::new("Notifications", "");
-        let header = adw::HeaderBar::builder().title_widget(&heading).build();
+        let header = adw::HeaderBar::builder()
+            .title_widget(&heading)
+            .css_classes(["notification-header"])
+            .build();
         let sidebar_toggle = icon_button("sidebar-show-symbolic", "Toggle subscriptions", None);
         let back = icon_button(
             "go-previous-symbolic",
