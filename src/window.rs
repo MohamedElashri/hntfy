@@ -2,7 +2,7 @@ use crate::{
     app::App,
     dialogs,
     inbox::{Filters, SearchMatches, TimelineRow, timeline_rows},
-    model::{Message, PRIORITIES, Topic, WebAction, now, web_link},
+    model::{Appearance, Message, PRIORITIES, Topic, WebAction, now, web_link},
     subscriptions::Status,
     widgets::*,
 };
@@ -284,8 +284,18 @@ impl View {
         header.pack_start(&sidebar_toggle);
         header.pack_start(&back);
         let menu = gio::Menu::new();
+        menu.append(Some("Publish"), Some("app.publish"));
+        let appearances = gio::Menu::new();
+        for mode in Appearance::OPTIONS {
+            let item = gio::MenuItem::new(Some(mode.label()), None);
+            item.set_action_and_target_value(
+                Some("app.appearance"),
+                Some(&mode.key().to_variant()),
+            );
+            appearances.append_item(&item);
+        }
+        menu.append_submenu(Some("Appearance"), &appearances);
         for (title, action) in [
-            ("Publish", "app.publish"),
             ("Preferences", "app.preferences"),
             ("Test notification", "app.test-notification"),
             ("Quit", "app.quit"),

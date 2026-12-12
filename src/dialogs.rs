@@ -587,7 +587,7 @@ pub fn preferences(app: &Rc<App>, view: &View) {
     let settings = app.profile.state().settings.clone();
     let appearance = combo(
         "Appearance",
-        &["Follow system", "Light", "Dark"],
+        &Appearance::OPTIONS.map(Appearance::label),
         settings.appearance as u32,
     );
     let quiet = adw::SwitchRow::builder()
@@ -622,11 +622,10 @@ pub fn preferences(app: &Rc<App>, view: &View) {
         let settings = Settings {
             quiet: quiet.is_active(),
             background: background.is_active(),
-            appearance: match appearance.selected() {
-                1 => Appearance::Light,
-                2 => Appearance::Dark,
-                _ => Appearance::System,
-            },
+            appearance: Appearance::OPTIONS
+                .get(appearance.selected() as usize)
+                .copied()
+                .unwrap_or_default(),
         };
         submit(&app, &form, false, {
             let app = app.clone();

@@ -41,6 +41,7 @@ pub struct TopicEdit {
 pub struct App {
     pub gtk: adw::Application,
     pub profile: Profile,
+    appearance_action: gio::SimpleAction,
     pub subscriptions: Rc<Supervisor>,
     pub composer: RefCell<Option<Rc<Composer>>>,
     view: RefCell<Option<Rc<View>>>,
@@ -77,6 +78,11 @@ impl App {
         let app = Rc::new(Self {
             gtk,
             profile: Profile::new(Storage::desktop()),
+            appearance_action: gio::SimpleAction::new_stateful(
+                "appearance",
+                Some(str::static_variant_type().as_ref()),
+                &Appearance::System.key().to_variant(),
+            ),
             subscriptions: Rc::new(Supervisor::default()),
             view: RefCell::default(),
             starting: Cell::new(true),
@@ -139,6 +145,7 @@ impl App {
                     return;
                 }
                 app.apply_settings();
+                app.appearance_action.set_enabled(error.is_none());
                 app.retry_cleanup();
                 app.start_subscriptions();
                 if let Some(view) = app.view() {
@@ -225,6 +232,7 @@ impl App {
                 dialogs::preferences(app, &view);
             }
         });
+        self.connect_appearance();
         self.action("search", None, |app, _| app.ensure_window().focus_search());
         self.action("mark-all-read", None, |app, _| {
             app.ensure_window().mark_all_read()
@@ -286,6 +294,46 @@ impl App {
             self.gtk
                 .set_accels_for_action(&format!("app.{action}"), &[shortcut]);
         }
+    }
+
+    fn connect_appearance(self: &Rc<Self>) {
+        self.appearance_action.set_enabled(false);
+        let weak = Rc::downgrade(self);
+        self.appearance_action
+            .connect_change_state(move |action, value| {
+                let Some(app) = weak.upgrade() else { return };
+                let Some(key) = value.and_then(glib::Variant::str) else {
+                    return;
+                };
+                let Some(appearance) = Appearance::OPTIONS
+                    .into_iter()
+                    .find(|mode| mode.key() == key)
+                else {
+                    return;
+                };
+                if app.profile.state().settings.appearance == appearance {
+                    return;
+                }
+                let owner = app.clone();
+                if owner.run_operation(async move {
+                    let result = app
+                        .profile
+                        .commit(|manifest| {
+                            manifest.settings.appearance = appearance;
+                            Ok(())
+                        })
+                        .await;
+                    match &result {
+                        Ok(_) => app.apply_settings(),
+                        Err(error) => app.toast(&format!("Could not save appearance. {error}")),
+                    }
+                    app.appearance_action.set_enabled(true);
+                    result.is_ok()
+                }) {
+                    action.set_enabled(false);
+                }
+            });
+        self.gtk.add_action(&self.appearance_action);
     }
 
     fn action(
@@ -394,10 +442,12 @@ impl App {
         self.gtk
             .style_manager()
             .set_color_scheme(match settings.appearance {
-                Appearance::System => adw::ColorScheme::Default,
+                Appearance::System => adw::ColorScheme::PreferLight,
                 Appearance::Light => adw::ColorScheme::ForceLight,
                 Appearance::Dark => adw::ColorScheme::ForceDark,
             });
+        self.appearance_action
+            .set_state(&settings.appearance.key().to_variant());
         if (settings.background || self.background_requested.get())
             && self.profile.error().is_none()
         {
