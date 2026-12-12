@@ -63,7 +63,6 @@ struct RenderedRow {
     read: bool,
     topic_label: String,
     show_topic: bool,
-    header: Option<String>,
 }
 
 pub struct View {
@@ -73,6 +72,10 @@ pub struct View {
     split: adw::OverlaySplitView,
     heading: adw::WindowTitle,
     search: gtk::SearchEntry,
+    search_bar: gtk::SearchBar,
+    search_button: gtk::Button,
+    quiet: gtk::ToggleButton,
+    saving_quiet: Cell<bool>,
     filters: gtk::Box,
     topic_settings: gtk::Button,
     compose: gtk::Button,
@@ -101,7 +104,7 @@ pub struct View {
     messages: gtk::ListBox,
     message_scroll: gtk::ScrolledWindow,
     more: gtk::Button,
-    reader: gtk::Stack,
+    content: gtk::Stack,
     reader_scroll: gtk::ScrolledWindow,
     reader_contents: gtk::Box,
     selected: RefCell<Option<String>>,
@@ -109,11 +112,10 @@ pub struct View {
     reader_entry: RefCell<Option<Entry>>,
     message_keys: RefCell<Vec<(String, String)>>,
     rendered_rows: RefCell<HashMap<String, RenderedRow>>,
+    row_dates: RefCell<HashMap<gtk::ListBoxRow, i64>>,
     search_matches: RefCell<SearchMatches>,
     filter: Cell<Filter>,
     limit: Cell<usize>,
-    scope_has_messages: Cell<bool>,
-    compact: Cell<bool>,
 }
 
 impl View {
@@ -121,15 +123,15 @@ impl View {
         let window = adw::ApplicationWindow::builder()
             .application(&app.gtk)
             .title("Hntfy")
-            .default_width(1160)
-            .default_height(750)
+            .default_width(940)
+            .default_height(680)
             .width_request(360)
             .height_request(420)
             .build();
         let split = adw::OverlaySplitView::builder()
-            .min_sidebar_width(215.0)
-            .max_sidebar_width(245.0)
-            .sidebar_width_fraction(0.20)
+            .min_sidebar_width(190.0)
+            .max_sidebar_width(220.0)
+            .sidebar_width_fraction(0.23)
             .enable_hide_gesture(true)
             .build();
         let overlay = adw::ToastOverlay::new();
@@ -150,7 +152,7 @@ impl View {
         let inbox_content = row(11);
         inbox_content.add_css_class("nav-row");
         inbox_content.append(&image(INBOX_ICON, 17));
-        let inbox_label = label("Inbox", &["heading"]);
+        let inbox_label = label("All notifications", &["heading"]);
         inbox_label.set_hexpand(true);
         inbox_content.append(&inbox_label);
         let inbox_unread = label("", &["caption", "dim-label"]);
@@ -160,7 +162,7 @@ impl View {
         sidebar.append(&inbox_list);
         let topic_section = row(0);
         topic_section.add_css_class("sidebar-section");
-        let topic_title = label("Subscriptions", &["heading"]);
+        let topic_title = label("Topics", &["caption", "heading", "dim-label"]);
         topic_title.set_hexpand(true);
         topic_section.append(&topic_title);
         let add_topic = icon_button(
@@ -194,9 +196,9 @@ impl View {
         split.set_sidebar(Some(&sidebar));
 
         let toolbar = adw::ToolbarView::builder()
-            .top_bar_style(adw::ToolbarStyle::Raised)
+            .top_bar_style(adw::ToolbarStyle::Flat)
             .build();
-        let heading = adw::WindowTitle::new("Inbox", "");
+        let heading = adw::WindowTitle::new("Notifications", "");
         let header = adw::HeaderBar::builder().title_widget(&heading).build();
         let sidebar_toggle = icon_button("sidebar-show-symbolic", "Toggle subscriptions", None);
         let back = icon_button(
@@ -216,7 +218,6 @@ impl View {
         compact_compose.set_visible(false);
         let menu = gio::Menu::new();
         for (title, action) in [
-            ("Mark all as read", "app.mark-all-read"),
             ("Preferences", "app.preferences"),
             ("Test notification", "app.test-notification"),
             ("Quit", "app.quit"),
@@ -233,13 +234,24 @@ impl View {
         );
         header.pack_end(&compose);
         header.pack_end(&compact_compose);
+        let quiet = gtk::ToggleButton::builder()
+            .icon_name("notifications-disabled-symbolic")
+            .css_classes(["flat"])
+            .build();
+        quiet.update_property(&[gtk::accessible::Property::Label("Do Not Disturb")]);
+        header.pack_end(&quiet);
+        let search_button = icon_button(
+            "system-search-symbolic",
+            "Search (Ctrl+F)",
+            Some("app.search"),
+        );
+        header.pack_end(&search_button);
         toolbar.add_top_bar(&header);
 
         let feed = column(0);
         feed.add_css_class("feed");
-        let controls = column(8);
+        let controls = row(8);
         controls.add_css_class("feed-controls");
-        let search_row = row(6);
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search messages")
             .search_delay(100)
@@ -248,9 +260,12 @@ impl View {
             .build();
         let topic_settings = icon_button("emblem-system-symbolic", "Topic settings", None);
         topic_settings.set_valign(gtk::Align::Center);
-        search_row.append(&search);
-        search_row.append(&topic_settings);
-        controls.append(&search_row);
+        let search_bar = gtk::SearchBar::builder()
+            .show_close_button(true)
+            .child(&search)
+            .build();
+        search_bar.connect_entry(&search);
+        feed.append(&search_bar);
         let filters = row(0);
         filters.set_halign(gtk::Align::Start);
         filters.add_css_class("linked");
@@ -270,6 +285,15 @@ impl View {
             filters.append(button);
         }
         controls.append(&filters);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        controls.append(&spacer);
+        controls.append(&icon_button(
+            "mail-mark-read-symbolic",
+            "Mark all as read",
+            Some("app.mark-all-read"),
+        ));
+        controls.append(&topic_settings);
         feed.append(
             &adw::Clamp::builder()
                 .maximum_size(920)
@@ -339,15 +363,13 @@ impl View {
             .build();
         pages.add_named(&message_scroll, Some("messages"));
         feed.append(&pages);
-        let reader = gtk::Stack::builder()
-            .vexpand(true)
+        let content = gtk::Stack::builder()
             .vhomogeneous(false)
-            .css_classes(["reader"])
+            .hhomogeneous(false)
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(110)
             .build();
-        let reader_empty = label("Select a message", &["dim-label"]);
-        reader_empty.set_halign(gtk::Align::Center);
-        reader_empty.set_valign(gtk::Align::Center);
-        reader.add_named(&reader_empty, Some("empty"));
+        content.add_named(&feed, Some("timeline"));
         let reader_contents = column(0);
         reader_contents.add_css_class("reader-content");
         let reader_scroll = gtk::ScrolledWindow::builder()
@@ -360,18 +382,8 @@ impl View {
                     .build(),
             )
             .build();
-        reader.add_named(&reader_scroll, Some("details"));
-        let panes = gtk::Paned::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .start_child(&feed)
-            .end_child(&reader)
-            .position(410)
-            .resize_start_child(false)
-            .resize_end_child(true)
-            .shrink_start_child(false)
-            .shrink_end_child(false)
-            .build();
-        toolbar.set_content(Some(&panes));
+        content.add_named(&reader_scroll, Some("details"));
+        toolbar.set_content(Some(&content));
         split.set_content(Some(&toolbar));
 
         let view = Rc::new(Self {
@@ -381,6 +393,10 @@ impl View {
             split,
             heading,
             search,
+            search_bar,
+            search_button,
+            quiet,
+            saving_quiet: Cell::default(),
             filters,
             topic_settings,
             compose,
@@ -409,7 +425,7 @@ impl View {
             messages,
             message_scroll,
             more,
-            reader,
+            content,
             reader_scroll,
             reader_contents,
             selected: RefCell::default(),
@@ -417,11 +433,10 @@ impl View {
             reader_entry: RefCell::default(),
             message_keys: RefCell::default(),
             rendered_rows: RefCell::default(),
+            row_dates: RefCell::default(),
             search_matches: RefCell::default(),
             filter: Cell::new(Filter::All),
             limit: Cell::new(PAGE),
-            scope_has_messages: Cell::new(false),
-            compact: Cell::new(false),
         });
         view.connect(
             reconnect,
@@ -450,6 +465,12 @@ impl View {
                     .get(row.index() as usize)
                     .map(|row| row.id.clone());
                 view.select(selected);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.messages.set_header_func(move |row, previous| {
+            if let Some(view) = weak.upgrade() {
+                view.set_day_heading(row, previous);
             }
         });
         let weak = Rc::downgrade(self);
@@ -522,33 +543,57 @@ impl View {
             }
         });
 
-        for width in [1030, 700] {
-            let breakpoint = adw::Breakpoint::new(
-                adw::BreakpointCondition::parse(&format!("max-width: {width}sp"))
-                    .expect("valid breakpoint"),
-            );
-            if width == 700 {
-                breakpoint.add_setter(&self.split, "collapsed", Some(&true.to_value()));
-                breakpoint.add_setter(&self.split, "show-sidebar", Some(&false.to_value()));
-                breakpoint.add_setter(&self.sidebar_close, "visible", Some(&true.to_value()));
-                breakpoint.add_setter(&self.compose, "visible", Some(&false.to_value()));
-                breakpoint.add_setter(&self.compact_compose, "visible", Some(&true.to_value()));
+        let weak = Rc::downgrade(self);
+        self.quiet.connect_toggled(move |button| {
+            if let Some(view) = weak.upgrade() {
+                view.set_quiet(button.is_active());
             }
-            let weak = Rc::downgrade(self);
-            breakpoint.connect_apply(move |_| {
-                if let Some(view) = weak.upgrade() {
-                    view.compact.set(true);
-                    view.update_layout();
+        });
+        let weak = Rc::downgrade(self);
+        self.search_bar
+            .connect_search_mode_enabled_notify(move |bar| {
+                if !bar.is_search_mode()
+                    && let Some(view) = weak.upgrade()
+                {
+                    view.search.set_text("");
                 }
             });
-            let weak = Rc::downgrade(self);
-            breakpoint.connect_unapply(move |_| {
-                if let Some(view) = weak.upgrade() {
-                    view.compact.set(false);
-                    view.update_layout();
+
+        let narrow = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse("max-width: 620sp").expect("valid breakpoint"),
+        );
+        narrow.add_setter(&self.split, "collapsed", Some(&true.to_value()));
+        narrow.add_setter(&self.split, "show-sidebar", Some(&false.to_value()));
+        narrow.add_setter(&self.sidebar_close, "visible", Some(&true.to_value()));
+        narrow.add_setter(&self.compose, "visible", Some(&false.to_value()));
+        narrow.add_setter(&self.compact_compose, "visible", Some(&true.to_value()));
+        self.window.add_breakpoint(narrow);
+    }
+
+    fn set_quiet(self: &Rc<Self>, enabled: bool) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        if self.saving_quiet.get() || app.profile.state().settings.quiet == enabled {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let owner = app.clone();
+        self.saving_quiet.set(true);
+        self.quiet.set_sensitive(false);
+        if !owner.run_operation(async move {
+            let result = app.set_quiet(enabled).await;
+            if let Some(view) = weak.upgrade() {
+                view.saving_quiet.set(false);
+                view.render_summary();
+                if let Err(error) = &result {
+                    view.toast(&format!("Could not change Do Not Disturb. {error}"), 5);
                 }
-            });
-            self.window.add_breakpoint(breakpoint);
+            }
+            result.is_ok()
+        }) {
+            self.saving_quiet.set(false);
+            self.render_summary();
         }
     }
 
@@ -591,10 +636,13 @@ impl View {
         if self.split.is_collapsed() {
             self.split.set_show_sidebar(false);
         }
-        if self.compact.get() && self.opened.borrow().is_some() {
-            self.go_back();
+        if self.opened.take().is_some() {
+            self.render_inbox();
         }
-        self.search.grab_focus();
+        if self.search_button.is_sensitive() {
+            self.search_bar.set_search_mode(true);
+            self.search.grab_focus();
+        }
     }
 
     fn reset_results(&self) {
@@ -609,6 +657,10 @@ impl View {
         };
         let state = app.profile.state();
         clear_list(&self.topics);
+        let mut labels = HashMap::new();
+        for sub in &state.subscriptions {
+            *labels.entry(sub.config.label()).or_insert(0) += 1;
+        }
         let rows: Vec<_> = state
             .subscriptions
             .iter()
@@ -628,10 +680,12 @@ impl View {
                 let details = column(2);
                 details.set_hexpand(true);
                 details.append(&compact_label(topic.label(), &[]));
-                details.append(&compact_label(
-                    topic.server_label(),
-                    &["caption", "dim-label"],
-                ));
+                if labels[topic.label()] > 1 {
+                    details.append(&compact_label(
+                        topic.server_label(),
+                        &["caption", "dim-label"],
+                    ));
+                }
                 content.append(&details);
                 let unread = label("", &["caption", "dim-label"]);
                 let disconnected = image("network-error-symbolic", 14);
@@ -753,6 +807,16 @@ impl View {
         let rows = self.topic_rows.borrow();
         let state = app.profile.state();
         let quiet = state.settings.quiet;
+        if !self.saving_quiet.get() {
+            self.quiet.set_active(quiet);
+            self.quiet
+                .set_sensitive(!app.starting() && app.profile.error().is_none());
+        }
+        self.quiet.set_tooltip_text(Some(if self.quiet.is_active() {
+            "Turn off Do Not Disturb"
+        } else {
+            "Turn on Do Not Disturb"
+        }));
         let SidebarCounts {
             online,
             errors,
@@ -845,7 +909,7 @@ impl View {
         };
         let state = app.profile.state();
         let selected = self.selected_id();
-        let opened = self.opened.borrow().clone();
+        let mut opened = self.opened.borrow().clone();
         let mut search = self.search_matches.borrow_mut();
         search.refine(
             &self.search.text(),
@@ -887,9 +951,8 @@ impl View {
             results.truncate(limit);
         }
         results.sort_unstable_by_key(|(order, _, _)| *order);
-        self.scope_has_messages.set(!entries.is_empty());
         self.topic_settings.set_visible(selected.is_some());
-        self.search.set_visible(!entries.is_empty());
+        self.search_button.set_sensitive(!entries.is_empty());
         self.filters.set_visible(!entries.is_empty());
         if let Some(action) = app
             .gtk
@@ -911,6 +974,7 @@ impl View {
             });
         if entry.is_none() {
             self.opened.take();
+            opened = None;
         }
         if let Some(entry) = &entry
             && entry.message.body_preview.is_some()
@@ -960,6 +1024,39 @@ impl View {
         }
     }
 
+    fn set_day_heading(&self, row: &gtk::ListBoxRow, previous: Option<&gtk::ListBoxRow>) {
+        let dates = self.row_dates.borrow();
+        let date_for = |row| {
+            dates
+                .get(row)
+                .and_then(|time| glib::DateTime::from_unix_local(*time).ok())
+        };
+        let date = date_for(row);
+        let same_day = previous.is_some_and(|previous| match (date.as_ref(), date_for(previous)) {
+            (Some(date), Some(previous)) => {
+                date.year() == previous.year() && date.day_of_year() == previous.day_of_year()
+            }
+            (None, None) => true,
+            _ => false,
+        });
+        if same_day {
+            row.set_header(None::<&gtk::Widget>);
+            return;
+        }
+        let title = date.map_or_else(
+            || "Unknown date".to_owned(),
+            |date| {
+                let today = glib::DateTime::now_local().expect("local time");
+                let yesterday = today.add_days(-1).expect("yesterday");
+                day_label(&date, &today, &yesterday)
+            },
+        );
+        row.set_header(Some(&label(
+            &title,
+            &["caption", "heading", "dim-label", "day-heading"],
+        )));
+    }
+
     fn render_results(
         &self,
         entries: &[(&Topic, &Message)],
@@ -997,14 +1094,12 @@ impl View {
             let keep = visible.contains(key.as_str());
             if !keep {
                 self.messages.remove(&entry.row);
+                self.row_dates.borrow_mut().remove(&entry.row);
             }
             keep
         });
         let mut keys = self.message_keys.borrow_mut();
         keys.clear();
-        let today = glib::DateTime::now_local().expect("local time");
-        let yesterday = today.add_days(-1).expect("yesterday");
-        let mut last_day: Option<String> = None;
         let mut opened_row = None;
         let mut focus_row = None;
         for (index, ((topic, message), key)) in entries.iter().zip(desired).enumerate() {
@@ -1017,8 +1112,12 @@ impl View {
             if needs_row {
                 if let Some(old) = cached.remove(&key) {
                     self.messages.remove(&old.row);
+                    self.row_dates.borrow_mut().remove(&old.row);
                 }
                 let row = message_row(topic, message, show_topic);
+                self.row_dates
+                    .borrow_mut()
+                    .insert(row.clone(), message.time);
                 self.messages.insert(&row, index as i32);
                 cached.insert(
                     key.clone(),
@@ -1028,7 +1127,6 @@ impl View {
                         read: message.read,
                         topic_label: topic.label().into(),
                         show_topic,
-                        header: None,
                     },
                 );
             }
@@ -1036,36 +1134,7 @@ impl View {
             if entry.row.index() != index as i32 {
                 self.messages.remove(&entry.row);
                 self.messages.insert(&entry.row, index as i32);
-                entry.header = None;
             }
-            let date = glib::DateTime::from_unix_local(message.time).ok();
-            let day = date
-                .as_ref()
-                .and_then(|time| time.format("%F").ok())
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let header = if last_day.as_ref() == Some(&day) {
-                String::new()
-            } else {
-                date.as_ref().map_or_else(
-                    || "Unknown date".to_owned(),
-                    |d| day_label(d, &today, &yesterday),
-                )
-            };
-            if entry.header.as_ref() != Some(&header) {
-                if header.is_empty() {
-                    entry
-                        .row
-                        .set_header(Some(&gtk::Separator::new(gtk::Orientation::Horizontal)));
-                } else {
-                    entry.row.set_header(Some(&label(
-                        &header,
-                        &["caption", "heading", "dim-label", "day-heading"],
-                    )));
-                }
-                entry.header = Some(header);
-            }
-            last_day = Some(day);
             if opened == Some(key.as_str()) {
                 opened_row = Some(entry.row.clone());
             }
@@ -1078,7 +1147,7 @@ impl View {
             self.messages.select_row(opened_row.as_ref());
         }
         self.more.set_visible(has_more);
-        if self.feed.is_visible()
+        if self.content.visible_child().as_ref() == Some(self.feed.upcast_ref())
             && focus_row != focus
             && let Some(row) = focus_row
         {
@@ -1096,7 +1165,6 @@ impl View {
         }
         self.reader_entry.replace(entry.clone());
         let Some(Entry { topic, message }) = entry else {
-            self.reader.set_visible_child_name("empty");
             return;
         };
         let head = row(12);
@@ -1216,7 +1284,6 @@ impl View {
             }
             self.reader_contents.append(&buttons);
         }
-        self.reader.set_visible_child_name("details");
         self.reader_scroll.vadjustment().set_value(0.0);
     }
 
@@ -1254,9 +1321,7 @@ impl View {
         }
         drop(state);
         self.render_inbox();
-        if self.compact.get() {
-            self.back.grab_focus();
-        }
+        self.back.grab_focus();
     }
 
     pub fn go_back(&self) {
@@ -1264,9 +1329,13 @@ impl View {
             self.split.set_show_sidebar(false);
             return;
         }
-        if self.opened.take().is_some() {
+        if let Some(key) = self.opened.take() {
             self.render_inbox();
-            self.search.grab_focus();
+            if let Some(row) = self.rendered_rows.borrow().get(&key) {
+                row.row.grab_focus();
+            } else {
+                self.search_button.grab_focus();
+            }
         }
     }
 
@@ -1300,39 +1369,21 @@ impl View {
             return;
         };
         let reader = self.reader_entry.borrow();
-        let compact = self.compact.get();
-        let details = reader.is_some();
         let selected = self.selected_id();
         let state = app.profile.state();
-        let topic = if compact && details {
-            reader.as_ref().map(|entry| &entry.topic)
+        let details = reader.is_some();
+        let topic = selected.as_deref().and_then(|id| state.find(id));
+        if let Some(entry) = reader.as_ref() {
+            self.heading.set_title(entry.topic.label());
         } else {
-            selected
-                .as_deref()
-                .and_then(|id| state.find(id))
-                .map(|sub| &sub.config)
-        };
-        self.heading.set_title(topic.map_or("Inbox", Topic::label));
-        self.heading.set_subtitle(
-            &topic
-                .filter(|_| !(compact && details))
-                .map(|topic| format!("{}/{}", topic.server_label(), topic.topic))
-                .unwrap_or_default(),
-        );
-        self.sidebar_toggle
-            .set_visible(self.split.is_collapsed() && !details);
-        self.back.set_visible(compact && details);
-        self.reader
-            .set_visible(self.scope_has_messages.get() && (!compact || details));
-        self.feed.set_visible(!compact || !details);
-        self.feed.set_size_request(
-            if !compact && self.scope_has_messages.get() {
-                315
-            } else {
-                -1
-            },
-            -1,
-        );
+            self.heading
+                .set_title(topic.map_or("Notifications", |sub| sub.config.label()));
+        }
+        self.sidebar_toggle.set_visible(!details);
+        self.search_button.set_visible(!details);
+        self.back.set_visible(details);
+        self.content
+            .set_visible_child_name(if details { "details" } else { "timeline" });
     }
 }
 
@@ -1364,7 +1415,7 @@ fn day_label(date: &glib::DateTime, today: &glib::DateTime, yesterday: &glib::Da
 }
 
 fn message_row(topic: &Topic, message: &Message, show_topic: bool) -> gtk::ListBoxRow {
-    let content = row(10);
+    let content = row(12);
     content.add_css_class("message-row");
     let marker = image("media-record-symbolic", 8);
     marker.set_valign(gtk::Align::Start);
@@ -1374,9 +1425,9 @@ fn message_row(topic: &Topic, message: &Message, show_topic: bool) -> gtk::ListB
         marker.set_tooltip_text(Some("Unread"));
     }
     content.append(&marker);
-    let lines = column(3);
+
+    let lines = column(4);
     lines.set_hexpand(true);
-    let heading = row(6);
     let subject = message
         .title
         .split_whitespace()
@@ -1392,11 +1443,14 @@ fn message_row(topic: &Topic, message: &Message, show_topic: bool) -> gtk::ListB
     } else {
         topic.label()
     };
+    let heading = row(8);
     let title = compact_label(title, if message.read { &[] } else { &["heading"] });
     title.set_hexpand(true);
     heading.append(&title);
     if !message.attachment.is_empty() {
-        heading.append(&image("mail-attachment-symbolic", 12));
+        let attachment = image("mail-attachment-symbolic", 14);
+        attachment.set_tooltip_text(Some("Attachment"));
+        heading.append(&attachment);
     }
     if let Some(time) = glib::DateTime::from_unix_local(message.time)
         .ok()
@@ -1407,23 +1461,23 @@ fn message_row(topic: &Topic, message: &Message, show_topic: bool) -> gtk::ListB
     lines.append(&heading);
     let preview = if !subject.is_empty() { body } else { rest };
     if !preview.trim().is_empty() {
-        lines.append(&compact_label(
+        let excerpt = compact_label(
             &preview.split_whitespace().collect::<Vec<_>>().join(" "),
             &["dim-label"],
-        ));
+        );
+        wrap(&excerpt);
+        excerpt.set_lines(2);
+        lines.append(&excerpt);
     }
-    let meta = [
-        show_topic.then(|| topic.label()),
-        (message.priority >= 4)
-            .then(|| priority_name(message.priority))
-            .flatten(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
-    if !meta.is_empty() {
-        lines.append(&compact_label(&meta, &["caption", "dim-label"]));
+    if show_topic || message.priority >= 4 {
+        let metadata = row(10);
+        if show_topic {
+            metadata.append(&compact_label(topic.label(), &["caption", "dim-label"]));
+        }
+        if let Some(priority) = priority_name(message.priority).filter(|_| message.priority >= 4) {
+            metadata.append(&label(priority, &["caption", "warning"]));
+        }
+        lines.append(&metadata);
     }
     content.append(&lines);
     gtk::ListBoxRow::builder().child(&content).build()

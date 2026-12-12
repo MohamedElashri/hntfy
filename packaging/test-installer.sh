@@ -98,6 +98,8 @@ done
 case $url in
     https://raw.githubusercontent.com/MohamedElashri/hntfy/updates/stable.meta*)
         cp -- "$HNTFY_TEST_RELEASES/channel/${url##*/}" "$output" ;;
+    https://github.com/MohamedElashri/hntfy/releases/latest/download/install.sh*)
+        cp -- "$HNTFY_TEST_RELEASES/0.2.0/${url##*/}" "$output" ;;
     https://github.com/MohamedElashri/hntfy/releases/download/v*/*)
         asset=${url##*/}
         version=${url%/*}
@@ -113,7 +115,13 @@ channel="$scratch/channel"
 bash packaging/sign-channel.sh "$scratch/0.2.0" "$scratch/release.key" "$scratch/release.pub" "$channel" >/dev/null
 cp -- "$channel/stable.meta" "$scratch/good-channel"
 cp -- "$channel/stable.meta.minisig" "$scratch/good-channel.minisig"
-bash install.sh --user --public-key "$key"
+# Exercise the bootstrap as it is invoked by the README commands.
+HNTFY_PUBLIC_KEY="$key" bash < bootstrap.sh
+reject 'Installer signature verification failed' env HNTFY_PUBLIC_KEY="$other_key" bash bootstrap.sh
+cp -- "$scratch/0.2.0/install.sh" "$scratch/good-installer"
+printf '\n# changed\n' >> "$scratch/0.2.0/install.sh"
+reject 'Installer signature verification failed' env HNTFY_PUBLIC_KEY="$key" bash bootstrap.sh
+mv -- "$scratch/good-installer" "$scratch/0.2.0/install.sh"
 [[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.2.0' ]]
 
 # A valid signature is insufficient if the channel has expired or names other bytes.

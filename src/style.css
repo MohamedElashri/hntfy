@@ -1,9 +1,9 @@
 .nav-row {
-    padding: 3px 4px;
+    padding: 4px 4px;
 }
 
 .sidebar-section {
-    margin: 8px 8px 1px 14px;
+    margin: 12px 8px 1px 14px;
 }
 
 .sidebar-footer {
@@ -19,11 +19,11 @@
 }
 
 .feed-controls {
-    padding: 12px 12px 8px;
+    padding: 14px 18px 6px;
 }
 
 .connection-notice {
-    margin: 0 12px 4px;
+    margin: 0 18px 4px;
     padding: 1px 3px 1px 8px;
     background: @card_bg_color;
     border: 1px solid @borders;
@@ -35,15 +35,15 @@
 }
 
 .history {
-    padding-bottom: 12px;
+    padding: 0 10px 12px;
 }
 
 .day-heading {
-    padding: 12px 12px 4px;
+    padding: 14px 10px 5px;
 }
 
 .message-row {
-    padding: 8px 12px;
+    padding: 11px 10px;
 }
 
 .unread-marker {
@@ -56,7 +56,7 @@
 }
 
 .reader-content {
-    padding: 24px;
+    padding: 26px 28px;
 }
 
 .reader-rule {

@@ -1,30 +1,23 @@
 # Hntfy
 
-**Your ntfy topics, right on your Linux desktop.**
+A notification inbox for Linux and any [ntfy](https://ntfy.sh/) server.
 
-![Hntfy's Linux inbox showing alerts from three ntfy topics](data/screenshot.png)
+![Hntfy showing recent notifications](data/screenshot.png)
 
 ## Install
 
-Get signed packages for Debian, Fedora, and Arch Linux from [the latest GitHub release](https://github.com/MohamedElashri/hntfy/releases/latest). Packages are available for x86-64 and ARM64.
-
-For a guided install, install Minisign first and set `HNTFY_PUBLIC_KEY` to the maintainer’s trusted public key. Then download and verify the installer.
-
 ```sh
-release=https://github.com/MohamedElashri/hntfy/releases/latest/download
-work=$(mktemp -d) && cd "$work" &&
-curl --disable --proto '=https' --proto-redir '=https' -fsSL -O "$release/install.sh" &&
-curl --disable --proto '=https' --proto-redir '=https' -fsSL -O "$release/install.sh.minisig" &&
-minisign -Vm install.sh -P "${HNTFY_PUBLIC_KEY:?Set the trusted Minisign public key}" &&
-bash ./install.sh --user --public-key "$HNTFY_PUBLIC_KEY"
+curl --disable --proto '=https' -fsS https://raw.githubusercontent.com/MohamedElashri/hntfy/main/bootstrap.sh | bash
 ```
 
-For a system install, use `sudo bash ./install.sh --system --public-key "$HNTFY_PUBLIC_KEY"` after verification. Rerun the same installer to update.
+```sh
+wget --no-config --max-redirect=0 -qO- https://raw.githubusercontent.com/MohamedElashri/hntfy/main/bootstrap.sh | bash
+```
+
+Install Minisign first. The bootstrap asks for the maintainer’s trusted public key and verifies the installer from the [latest release](https://github.com/MohamedElashri/hntfy/releases/latest). For unattended installs, export `HNTFY_PUBLIC_KEY`. To install system-wide, end either command with `bash -s -- --system`.
 
 ## Quick start
 
-Open **Hntfy**, select **Add topic** (Ctrl+N), and paste your ntfy topic URL. Open **Authentication** for a private topic on an HTTPS server. Press Ctrl+P to publish a test message.
+Open Hntfy, press Ctrl+N, and paste your ntfy topic URL.
 
-## License
-
-[GNU General Public License v3.0](LICENSE).
+[GPL-3.0-only](LICENSE)

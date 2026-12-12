@@ -447,6 +447,17 @@ impl App {
         }
     }
 
+    pub async fn set_quiet(&self, quiet: bool) -> Result<()> {
+        self.profile
+            .commit(|manifest| {
+                manifest.settings.quiet = quiet;
+                Ok(())
+            })
+            .await?;
+        self.apply_settings();
+        Ok(())
+    }
+
     pub async fn save_settings(&self, settings: Settings) -> Result<()> {
         self.profile
             .commit(|manifest| {

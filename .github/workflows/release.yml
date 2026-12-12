@@ -65,7 +65,7 @@ jobs:
       - name: Check and test
         shell: bash
         run: |
-          shellcheck install.sh packaging/*.sh
+          shellcheck bootstrap.sh install.sh packaging/*.sh
           cargo fmt --all --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
