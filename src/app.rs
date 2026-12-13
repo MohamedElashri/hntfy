@@ -1,13 +1,16 @@
 use crate::{
     dialogs::{self, Composer},
     model::{
-        APP_ID, Appearance, Attempt, Auth, EventChange, EventSource, Message, ReplayCursor,
-        Settings, Topic, normalize_server, now, require_https, topic_endpoint, web_link,
+        APP_ID, Appearance, Attempt, Auth, DEFAULT_SERVER, EventChange, EventSource, Message,
+        ReplayCursor, ServerProfile, Settings, Topic, event_tags, normalize_server, now,
+        require_https, topic_endpoint, web_link,
     },
+    policies::{AlertRules, HeartbeatWatch, WatchSchedule, WatchStatus, local_minute},
     secrets,
+    servers::{ServerEdit, SubscriptionExport},
     store::{Cleanup, Profile, ReadChange, Storage},
-    subscriptions::Supervisor,
-    transport::{self, PublishError, Publisher, ReplayNotice},
+    subscriptions::{Status, Supervisor},
+    transport::{self, PublishError, Publisher, ReplayNotice, Target, TrustCache},
     window::View,
 };
 use adw::prelude::*;
@@ -28,6 +31,7 @@ pub struct TopicEdit {
     pub topic: String,
     pub name: String,
     pub auth: Auth,
+    pub use_server_profile: bool,
     pub upgrade: bool,
     pub username: String,
     pub secret: String,
@@ -36,6 +40,8 @@ pub struct TopicEdit {
     pub muted: bool,
     pub preview: bool,
     pub priority: u8,
+    pub alerts: AlertRules,
+    pub heartbeat: Option<WatchSchedule>,
 }
 
 pub struct App {
@@ -43,6 +49,7 @@ pub struct App {
     pub profile: Profile,
     appearance_action: gio::SimpleAction,
     pub subscriptions: Rc<Supervisor>,
+    trust: Rc<TrustCache>,
     pub composer: RefCell<Option<Rc<Composer>>>,
     view: RefCell<Option<Rc<View>>>,
     starting: Cell<bool>,
@@ -67,6 +74,10 @@ pub struct App {
     cleanup_error: Cell<bool>,
     cleanup_delay: Cell<u64>,
     cleanup_timer: RefCell<Option<glib::SourceId>>,
+    watch_clock: Cell<i64>,
+    watch_network: Cell<bool>,
+    watch_fresh_since: Cell<i64>,
+    heartbeat_notifications: RefCell<HashSet<String>>,
 }
 
 impl App {
@@ -75,6 +86,7 @@ impl App {
             .application_id(APP_ID)
             .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
             .build();
+        let trust = Rc::new(TrustCache::default());
         let app = Rc::new(Self {
             gtk,
             profile: Profile::new(Storage::desktop()),
@@ -83,7 +95,8 @@ impl App {
                 Some(str::static_variant_type().as_ref()),
                 &Appearance::System.key().to_variant(),
             ),
-            subscriptions: Rc::new(Supervisor::default()),
+            subscriptions: Rc::new(Supervisor::new(trust.clone())),
+            trust,
             view: RefCell::default(),
             starting: Cell::new(true),
             pending_message: RefCell::default(),
@@ -108,6 +121,10 @@ impl App {
             cleanup_error: Cell::new(false),
             cleanup_delay: Cell::new(5),
             cleanup_timer: RefCell::new(None),
+            watch_clock: Cell::new(now()),
+            watch_network: Cell::new(true),
+            watch_fresh_since: Cell::new(now()),
+            heartbeat_notifications: RefCell::default(),
         });
         app.connect_application();
         app
@@ -148,6 +165,7 @@ impl App {
                 app.appearance_action.set_enabled(error.is_none());
                 app.retry_cleanup();
                 app.start_subscriptions();
+                app.run_policies();
                 if let Some(view) = app.view() {
                     view.render_sidebar();
                     view.render_inbox();
@@ -197,6 +215,17 @@ impl App {
                 }
             }
         });
+        let weak = Rc::downgrade(self);
+        self.signal_sources
+            .borrow_mut()
+            .push(glib::timeout_add_seconds_local(20, move || {
+                if let Some(app) = weak.upgrade() {
+                    app.run_policies();
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
+            }));
         for signal in [libc::SIGTERM, libc::SIGINT] {
             let weak = Rc::downgrade(self);
             self.signal_sources
@@ -218,7 +247,7 @@ impl App {
                 view.toast(&error, 0);
                 return;
             }
-            dialogs::topic(app, &view, None);
+            dialogs::topic(app, &view, None, None);
         });
         self.action("publish", None, |app, _| {
             let view = app.ensure_window();
@@ -230,6 +259,16 @@ impl App {
             let view = app.ensure_window();
             if !app.starting() {
                 dialogs::preferences(app, &view);
+            }
+        });
+        self.action("servers", None, |app, _| {
+            let view = app.ensure_window();
+            if !app.starting() {
+                if let Some(error) = app.profile.error() {
+                    view.toast(&error, 0);
+                } else {
+                    dialogs::servers(app, &view);
+                }
             }
         });
         self.connect_appearance();
@@ -505,7 +544,12 @@ impl App {
         self.publishing.replace(Some(cancellable.clone()));
         let result = self
             .publisher
-            .publish(&topic, &attempt.payload, &cancellable)
+            .publish(
+                self.connection_target(topic),
+                &self.trust,
+                &attempt.payload,
+                &cancellable,
+            )
             .await;
         self.publishing.take();
         result
@@ -567,7 +611,12 @@ impl App {
         });
     }
 
-    pub async fn save_settings(&self, settings: Settings) -> Result<()> {
+    pub async fn save_settings(&self, mut settings: Settings) -> Result<()> {
+        settings.default_server = if settings.default_server.trim().is_empty() {
+            DEFAULT_SERVER.into()
+        } else {
+            normalize_server(&settings.default_server)?
+        };
         self.profile
             .commit(|manifest| {
                 manifest.settings = settings;
@@ -576,6 +625,155 @@ impl App {
             .await?;
         self.apply_settings();
         Ok(())
+    }
+
+    fn connection_target(&self, topic: Topic) -> Target {
+        let profile = topic.server_profile_id.as_ref().and_then(|id| {
+            self.profile
+                .state()
+                .servers
+                .iter()
+                .find(|server| &server.id == id)
+                .cloned()
+        });
+        Target { topic, profile }
+    }
+
+    pub async fn save_server(
+        self: &Rc<Self>,
+        previous: Option<ServerProfile>,
+        edit: ServerEdit,
+    ) -> Result<()> {
+        let mut next = edit.profile(previous.as_ref())?;
+        let staged = if edit.token.is_empty() {
+            None
+        } else {
+            let id = glib::uuid_string_random().to_string();
+            next.credential_id = Some(id.clone());
+            Some(id)
+        };
+        let validate = |servers: &[ServerProfile]| {
+            if previous.as_ref().is_some_and(|expected| {
+                servers.iter().find(|server| server.id == expected.id) != Some(expected)
+            }) {
+                bail!("This server profile changed. Open it again.");
+            }
+            if servers
+                .iter()
+                .any(|server| server.id != next.id && server.server == next.server)
+            {
+                bail!("A profile already exists for this server URL.");
+            }
+            Ok(())
+        };
+        validate(&self.profile.state().servers)?;
+        if let Some(id) = &staged {
+            self.staged_credentials.borrow_mut().insert(id.clone());
+        }
+        let result = async {
+            if let Some(id) = &staged {
+                self.profile
+                    .commit(|manifest| {
+                        manifest.cleanup.push(Cleanup::Credential(id.clone()));
+                        Ok(())
+                    })
+                    .await?;
+                secrets::save(id, &next.name, &edit.token).await?;
+            }
+            self.profile
+                .commit(|manifest| {
+                    validate(&manifest.servers)?;
+                    if let Some(current) = manifest
+                        .servers
+                        .iter_mut()
+                        .find(|server| server.id == next.id)
+                    {
+                        *current = next.clone();
+                    } else {
+                        manifest.servers.push(next.clone());
+                    }
+                    if let Some(id) = &staged {
+                        manifest
+                            .cleanup
+                            .retain(|job| job != &Cleanup::Credential(id.clone()));
+                    }
+                    if let Some(id) = previous
+                        .as_ref()
+                        .and_then(|server| server.credential_id.as_ref())
+                        && next.credential_id.as_ref() != Some(id)
+                    {
+                        manifest.cleanup.push(Cleanup::Credential(id.clone()));
+                    }
+                    Ok(())
+                })
+                .await
+        }
+        .await;
+        if let Some(id) = &staged {
+            self.staged_credentials.borrow_mut().remove(id);
+        }
+        self.retry_cleanup();
+        result?;
+        self.expire_history(now());
+        if previous.as_ref().is_some_and(|old| {
+            old.ca_file.is_some()
+                || next.ca_file.is_some()
+                || old.credential_id != next.credential_id
+        }) {
+            let ids: Vec<_> = self
+                .profile
+                .state()
+                .subscriptions
+                .iter()
+                .filter(|sub| sub.config.server_profile_id.as_ref() == Some(&next.id))
+                .map(|sub| sub.config.id.clone())
+                .collect();
+            for id in ids {
+                self.reconnect(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn remove_server(self: &Rc<Self>, server: &ServerProfile) -> Result<()> {
+        self.profile.commit(|manifest| {
+            if manifest.servers.iter().find(|entry| entry.id == server.id) != Some(server) {
+                bail!("This server profile changed. Open it again.");
+            }
+            if manifest.subscriptions.iter().any(|sub| sub.server_profile_id.as_ref() == Some(&server.id)) {
+                bail!("Switch the linked subscriptions to another authentication option before removing this profile.");
+            }
+            manifest.servers.retain(|entry| entry.id != server.id);
+            if let Some(id) = &server.credential_id {
+                manifest.cleanup.push(Cleanup::Credential(id.clone()));
+            }
+            Ok(())
+        }).await?;
+        self.trust.remove(&server.id);
+        self.retry_cleanup();
+        Ok(())
+    }
+
+    pub async fn import_topics(
+        self: &Rc<Self>,
+        export: SubscriptionExport,
+        use_saved_profiles: bool,
+    ) -> Result<usize> {
+        let mut added = Vec::new();
+        self.profile
+            .commit(|manifest| {
+                added = export.apply(manifest, use_saved_profiles);
+                Ok(())
+            })
+            .await?;
+        for id in &added {
+            self.reconnect(id);
+        }
+        if let Some(view) = self.view() {
+            view.render_sidebar();
+            view.render_inbox();
+        }
+        Ok(added.len())
     }
 
     pub async fn save_topic(
@@ -592,6 +790,12 @@ impl App {
             (server, old.topic.clone())
         } else {
             topic_endpoint(&values.server, &values.topic)?
+        };
+        let server_profile_id = if values.use_server_profile {
+            Some(self.profile.state().servers.iter().find(|profile| profile.server == server)
+                .context("Add a profile for this URL in Servers, or choose another authentication option.")?.id.clone())
+        } else {
+            None
         };
         let username = if values.auth == Auth::Basic {
             values.username.trim().to_owned()
@@ -643,13 +847,27 @@ impl App {
             import_cache: values.import_cache,
             ..Topic::default()
         });
+        let heartbeat = values.heartbeat.map(|schedule| {
+            old.heartbeat
+                .as_ref()
+                .filter(|watch| watch.schedule == schedule)
+                .cloned()
+                .unwrap_or_else(|| HeartbeatWatch {
+                    id: glib::uuid_string_random().to_string(),
+                    started: now(),
+                    schedule,
+                })
+        });
         let next = Topic {
+            alerts: values.alerts,
+            heartbeat,
             server,
             topic,
             name: values.name.trim().to_owned(),
             auth: values.auth,
             username,
             credential_id,
+            server_profile_id,
             muted: values.muted,
             muted_until: old.muted_until.filter(|_| values.muted == old.muted),
             preview: values.preview,
@@ -694,6 +912,14 @@ impl App {
             self.profile
                 .commit(|manifest| {
                     validate(&manifest.subscriptions)?;
+                    if let Some(id) = &next.server_profile_id
+                        && !manifest
+                            .servers
+                            .iter()
+                            .any(|profile| &profile.id == id && profile.server == next.server)
+                    {
+                        bail!("The server profile changed. Choose a server profile again.");
+                    }
                     if let Some(current) = manifest
                         .subscriptions
                         .iter_mut()
@@ -721,6 +947,9 @@ impl App {
         }
         self.retry_cleanup();
         result?;
+        if old.heartbeat != next.heartbeat {
+            self.withdraw_heartbeat(&next.id);
+        }
         if old.preview
             && !next.preview
             && let Some(sub) = self.profile.state().find(&next.id)
@@ -734,6 +963,7 @@ impl App {
             || old.credential_id != next.credential_id
             || old.server != next.server
             || old.auth != next.auth
+            || old.server_profile_id != next.server_profile_id
         {
             self.reconnect(&next.id);
         }
@@ -760,6 +990,7 @@ impl App {
             })
             .await?;
         self.subscriptions.remove(&topic.id);
+        self.withdraw_heartbeat(&topic.id);
         for subscription in removed {
             for message in subscription.history.messages {
                 self.gtk
@@ -780,6 +1011,20 @@ impl App {
             .state()
             .subscriptions
             .iter()
+            .map(|sub| sub.config.id.clone())
+            .collect();
+        for id in ids {
+            self.reconnect(&id);
+        }
+    }
+
+    pub fn reconnect_server(self: &Rc<Self>, server: &str) {
+        let ids: Vec<_> = self
+            .profile
+            .state()
+            .subscriptions
+            .iter()
+            .filter(|sub| sub.config.server == server)
             .map(|sub| sub.config.id.clone())
             .collect();
         for id in ids {
@@ -816,9 +1061,9 @@ impl App {
         };
         let weak = Rc::downgrade(self);
         let sid = id.to_owned();
-        let receive = move |event, source| {
+        let receive = move |event, source, observed_at| {
             if let Some(app) = weak.upgrade() {
-                app.receive(&sid, &event, source);
+                app.receive(&sid, &event, source, observed_at);
             }
         };
         let weak = Rc::downgrade(self);
@@ -849,27 +1094,171 @@ impl App {
                 }
             }
         };
-        self.subscriptions
-            .start(topic, since, changed, receive, first_skip, replay);
+        self.subscriptions.start(
+            self.connection_target(topic),
+            since,
+            changed,
+            receive,
+            first_skip,
+            replay,
+        );
     }
 
-    fn receive(self: &Rc<Self>, id: &str, event: &serde_json::Value, source: EventSource) {
+    fn alert_suppressed<'a>(
+        &self,
+        topic: &Topic,
+        tags: impl Iterator<Item = &'a str> + Clone,
+        time: i64,
+    ) -> bool {
+        let minute = local_minute(time);
+        topic.alerts.suppresses(tags.clone(), minute)
+            || self
+                .profile
+                .state()
+                .servers
+                .iter()
+                .find(|profile| profile.server == topic.server)
+                .is_some_and(|profile| profile.alerts.suppresses(tags, minute))
+    }
+
+    fn expire_history(self: &Rc<Self>, time: i64) {
+        let expired = self.profile.expire_history(time);
+        for (id, notifications) in &expired {
+            for notification in notifications {
+                self.gtk.withdraw_notification(notification);
+            }
+            self.queue_render(id);
+        }
+        if !expired.is_empty() {
+            self.schedule_history(Duration::from_millis(100));
+        }
+    }
+
+    pub fn heartbeat_status(&self, id: &str) -> Option<WatchStatus> {
+        let state = self.profile.state();
+        let sub = state.find(id)?;
+        let watch = sub.config.heartbeat.as_ref()?;
         let time = now();
-        let Some((change, topic, quiet)) = self.profile.receive(id, event, time, source) else {
+        let live_since = self.subscriptions.health(id).and_then(|health| {
+            let fresh = self.watch_fresh_since.get();
+            let last = health.last_activity?;
+            let connected = health.last_connected?;
+            (matches!(health.status, Status::Online)
+                && last >= fresh
+                && (0..=120).contains(&time.saturating_sub(last)))
+            .then_some(connected.max(fresh))
+        });
+        Some(watch.status(&sub.history.heartbeat, time, live_since))
+    }
+
+    fn run_policies(self: &Rc<Self>) {
+        if self.starting() || self.quitting.get() || self.profile.error().is_some() {
+            return;
+        }
+        let time = now();
+        let previous = self.watch_clock.replace(time);
+        let available = gio::NetworkMonitor::default().is_network_available();
+        let changed = self.watch_network.replace(available) != available;
+        if !(0..=45).contains(&time.saturating_sub(previous)) || changed {
+            self.watch_fresh_since.set(time);
+        }
+        self.expire_history(time);
+        let (quiet, watches) = {
+            let state = self.profile.state();
+            (
+                state.settings.quiet,
+                state
+                    .subscriptions
+                    .iter()
+                    .filter(|sub| sub.config.heartbeat.is_some())
+                    .map(|sub| sub.config.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for topic in &watches {
+            let notification = format!("heartbeat-{}", topic.id);
+            let Some(status) = self.heartbeat_status(&topic.id) else {
+                continue;
+            };
+            if let WatchStatus::Overdue(deadline) = status {
+                if !quiet
+                    && !topic.is_muted(time)
+                    && !self.alert_suppressed(topic, std::iter::empty(), time)
+                    && let Some(watch) = &topic.heartbeat
+                    && self
+                        .profile
+                        .mark_heartbeat_alerted(&topic.id, &watch.id, deadline)
+                {
+                    let note = gio::Notification::new("Heartbeat overdue");
+                    if topic.preview {
+                        note.set_body(Some(&notification_text(&format!(
+                            "{} · {}",
+                            topic.label(),
+                            topic.server_label()
+                        ))));
+                    }
+                    note.set_icon(&gio::ThemedIcon::new(APP_ID));
+                    self.gtk.send_notification(Some(&notification), &note);
+                    self.heartbeat_notifications
+                        .borrow_mut()
+                        .insert(topic.id.clone());
+                    self.schedule_history(Duration::from_millis(500));
+                }
+            } else if self.heartbeat_notifications.borrow_mut().remove(&topic.id) {
+                self.gtk.withdraw_notification(&notification);
+            }
+        }
+        if !watches.is_empty()
+            && let Some(view) = self.view()
+        {
+            view.render_topics(watches.iter().map(|topic| topic.id.as_str()));
+        }
+    }
+
+    fn withdraw_heartbeat(&self, id: &str) {
+        self.heartbeat_notifications.borrow_mut().remove(id);
+        self.gtk.withdraw_notification(&format!("heartbeat-{id}"));
+    }
+
+    fn receive(
+        self: &Rc<Self>,
+        id: &str,
+        event: &serde_json::Value,
+        source: EventSource,
+        observed_at: i64,
+    ) {
+        let time = now();
+        let Some((change, topic, quiet, expired)) =
+            self.profile.receive(id, event, observed_at, source)
+        else {
             return;
         };
         self.schedule_history(Duration::from_millis(500));
+        for notification in &expired {
+            self.gtk.withdraw_notification(notification);
+        }
         let changed = match change {
             EventChange::Received { message, evicted } => {
                 if let Some(evicted) = evicted {
                     if evicted.id == message.id {
+                        if !expired.is_empty() {
+                            self.queue_render(id);
+                        }
                         return;
                     }
                     self.gtk
                         .withdraw_notification(&topic.notification_id(&evicted));
                 }
+                if expired.contains(&topic.notification_id(&message)) {
+                    self.queue_render(id);
+                    return;
+                }
+                if matches!(source, EventSource::Replay(_)) {
+                    self.subscriptions.recovered_message(id);
+                }
                 if !quiet
                     && !topic.is_muted(time)
+                    && !self.alert_suppressed(&topic, event_tags(event), time)
                     && !message.read
                     && message.priority >= topic.priority
                 {
@@ -889,7 +1278,7 @@ impl App {
             }
             EventChange::Recorded => false,
         };
-        if changed {
+        if changed || !expired.is_empty() {
             self.queue_render(id);
         }
     }
@@ -1038,14 +1427,21 @@ impl App {
         match job {
             Cleanup::History(id) => self.profile.delete_history(id).await?,
             Cleanup::Credential(id) => {
-                if self
-                    .profile
-                    .state()
-                    .subscriptions
-                    .iter()
-                    .any(|sub| sub.config.credential_id.as_ref() == Some(id))
                 {
-                    bail!("These credentials still belong to an active subscription.");
+                    let state = self.profile.state();
+                    if state
+                        .subscriptions
+                        .iter()
+                        .any(|sub| sub.config.credential_id.as_ref() == Some(id))
+                        || state
+                            .servers
+                            .iter()
+                            .any(|server| server.credential_id.as_ref() == Some(id))
+                    {
+                        bail!(
+                            "These credentials still belong to an active subscription or server profile."
+                        );
+                    }
                 }
                 secrets::remove(id).await?;
             }

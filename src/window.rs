@@ -3,6 +3,7 @@ use crate::{
     dialogs,
     inbox::{Filters, SearchMatches, TimelineRow, timeline_rows},
     model::{Appearance, Message, PRIORITIES, Topic, WebAction, now, web_link},
+    policies::WatchStatus,
     subscriptions::Status,
     widgets::*,
 };
@@ -296,6 +297,7 @@ impl View {
         }
         menu.append_submenu(Some("Appearance"), &appearances);
         for (title, action) in [
+            ("Servers", "app.servers"),
             ("Preferences", "app.preferences"),
             ("Test notification", "app.test-notification"),
             ("Quit", "app.quit"),
@@ -585,7 +587,7 @@ impl View {
             {
                 let topic = app.profile.state().find(&id).map(|sub| sub.config.clone());
                 if topic.is_some() {
-                    dialogs::topic(&app, &view, topic);
+                    dialogs::topic(&app, &view, topic, None);
                 }
             }
         });
@@ -808,9 +810,20 @@ impl View {
                 "folder-symbolic"
             }));
             let status = app.subscriptions.status(id);
-            let connection = status.as_ref().map_or("Offline", Status::description);
-            let error = matches!(status, Some(Status::Error(_) | Status::Retrying(_)));
+            let connection = status
+                .as_ref()
+                .map_or_else(|| "Offline".into(), Status::description);
+            let connection = connection.as_ref();
+            let error = matches!(status, Some(Status::Error(_) | Status::Retrying(..)));
             let mut notices = Vec::new();
+            let heartbeat = app.heartbeat_status(id);
+            if let Some(status @ (WatchStatus::Unknown | WatchStatus::Overdue(_))) = heartbeat {
+                notices.push(status.label().into());
+            }
+            let recovery = app
+                .subscriptions
+                .health(id)
+                .and_then(|health| health.recovery.summary());
             if let Some(history) = app.profile.history_warning(id) {
                 notices.push(history);
             }
@@ -860,6 +873,14 @@ impl View {
             row.row.set_tooltip_text(Some(
                 &std::iter::once(connection)
                     .chain(muted.then_some("Topic muted"))
+                    .chain(
+                        heartbeat
+                            .filter(|status| {
+                                matches!(status, WatchStatus::Waiting | WatchStatus::Received)
+                            })
+                            .map(WatchStatus::label),
+                    )
+                    .chain(recovery.as_deref())
                     .chain(notices.iter().map(String::as_str))
                     .collect::<Vec<_>>()
                     .join("\n"),

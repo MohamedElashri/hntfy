@@ -13,6 +13,10 @@ trap 'rm -rf -- "$scratch"' EXIT
 export HOME="$scratch/desktop user"
 export XDG_DATA_HOME="$scratch/user data"
 mkdir -p -- "$HOME"
+theme_dir="$XDG_DATA_HOME/icons/hicolor"
+mkdir -p -- "$theme_dir/256x256/apps"
+: > "$theme_dir/icon-theme.cache"
+touch -t 200001010000 -- "$theme_dir" "$theme_dir/icon-theme.cache"
 arch=$(uname -m)
 minisign -GW -p "$scratch/release.pub" -s "$scratch/release.key" >/dev/null
 minisign -GW -p "$scratch/other.pub" -s "$scratch/other.key" >/dev/null
@@ -68,6 +72,12 @@ mv -- "$scratch/good-manifest" "$scratch/0.1.0/SHA256SUMS"
 reject 'differs from the requested version' \
     bash packaging/install.sh --user --public-key "$key" --version 1.0.0 --offline "$scratch/0.1.0"
 bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
+test -f "$theme_dir/256x256/apps/io.github.melashri.Hntfy.png"
+if [[ ! $theme_dir -nt $theme_dir/icon-theme.cache ]] &&
+    ! grep -aFq 'io.github.melashri.Hntfy' "$theme_dir/icon-theme.cache"; then
+    echo 'The user installer did not refresh the hicolor icon cache.' >&2
+    exit 1
+fi
 bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
 [[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.1.0' ]]
 rm -- "$HOME/.local/lib/hntfy/current/hntfy"

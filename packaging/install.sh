@@ -237,11 +237,12 @@ else
         die 'The current path does not belong to this installer.'
     fi
 
+    icon_theme="$data/icons/hicolor"
     links=(
         "$prefix/bin/hntfy"
         "$data/applications/$app_id.desktop"
         "$data/dbus-1/services/$app_id.service"
-        "$data/icons/hicolor/256x256/apps/$app_id.png"
+        "$icon_theme/256x256/apps/$app_id.png"
     )
     targets=(hntfy hntfy.desktop hntfy.service hntfy.png)
     for i in "${!links[@]}"; do
@@ -293,6 +294,17 @@ else
     ln -sT -- "$generation" "$staging/current"
     mv -Tf -- "$staging/current" "$root/current"
     pending_generation=
+    # Icon theme caches track the modification time of the theme root.
+    if ! touch -m -- "$icon_theme"; then
+        printf '%s\n' 'Hntfy installer could not refresh the desktop icon.' >&2
+    fi
+    if [[ -f $icon_theme/icon-theme.cache ]]; then
+        if command -v gtk4-update-icon-cache >/dev/null; then
+            gtk4-update-icon-cache --force --ignore-theme-index --quiet "$icon_theme" || :
+        elif command -v gtk-update-icon-cache >/dev/null; then
+            gtk-update-icon-cache --force --ignore-theme-index --quiet "$icon_theme" || :
+        fi
+    fi
 fi
 
 printf 'Installed Hntfy %s. If Hntfy is running, choose Quit and reopen it to use the update.\n' "$version"

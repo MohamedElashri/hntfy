@@ -1,12 +1,12 @@
 use crate::{
     async_io::{AttemptCancellation, Deadline, callback},
     model::{
-        Auth, EventSource, MAX_DRAFT_BYTES, MAX_SERVER_TIME, Payload, ReplayCursor, Topic,
-        normalize_server, now, require_https, valid_id, validate_topic,
+        Auth, EventSource, MAX_DRAFT_BYTES, MAX_SERVER_TIME, Payload, ReplayCursor, ServerProfile,
+        Topic, normalize_server, now, require_https, valid_id, validate_topic,
     },
     secrets,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use futures_channel::oneshot;
 use futures_util::future::{Either, select};
@@ -16,14 +16,20 @@ use serde::Serialize;
 use serde_json::Value;
 use soup::prelude::*;
 use std::{
-    cell::RefCell,
-    collections::{HashSet, VecDeque},
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
+    fs::Metadata,
+    os::unix::fs::MetadataExt,
+    path::Path,
     pin::pin,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 // JSON escaping can use six wire bytes per input byte. Leave room for event metadata.
+mod shared_live;
+pub use shared_live::LivePool;
+
 const MAX_WIRE_BYTES: usize = 8 * MAX_DRAFT_BYTES;
 const FRAME_CHUNK: usize = 8192;
 const LIVE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
@@ -60,9 +66,8 @@ impl HttpError {
             .and_then(|headers| headers.one("Retry-After"))
             .map_or(0, |value| retry_after(value.trim(), now()));
         let description = match code {
-            401 | 403 => {
-                format!("Server returned HTTP {code}. Check the topic credentials and permissions.")
-            }
+            401 => "Authentication failed (HTTP 401). Check the saved credentials.".into(),
+            403 => "Topic access denied (HTTP 403). Check the server’s topic permissions.".into(),
             413 => {
                 "The server rejected the message because it is too large. Shorten it and try again."
                     .into()
@@ -102,22 +107,151 @@ fn session(timeout: u32) -> soup::Session {
         .build()
 }
 
+#[derive(PartialEq, Eq)]
+struct CaRevision {
+    path: String,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[derive(Default)]
+pub struct TrustCache(RefCell<HashMap<String, (CaRevision, gio::TlsFileDatabase)>>);
+
+impl TrustCache {
+    fn database(&self, profile: &ServerProfile) -> Result<Option<gio::TlsFileDatabase>> {
+        let Some(file) = profile.ca_file.as_deref() else {
+            self.remove(&profile.id);
+            return Ok(None);
+        };
+        let metadata = inspect_ca(&profile.server, file)?;
+        let revision = CaRevision {
+            path: file.into(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        };
+        if let Some((stored, database)) = self.0.borrow().get(&profile.id)
+            && stored == &revision
+        {
+            return Ok(Some(database.clone()));
+        }
+        let database = load_ca(Path::new(file))?;
+        self.0
+            .borrow_mut()
+            .insert(profile.id.clone(), (revision, database.clone()));
+        Ok(Some(database))
+    }
+
+    pub fn remove(&self, id: &str) {
+        self.0.borrow_mut().remove(id);
+    }
+}
+
+pub struct Target {
+    pub topic: Topic,
+    pub profile: Option<ServerProfile>,
+}
+
+impl Target {
+    fn resolve(self, trust: &TrustCache) -> Result<(Topic, Option<gio::TlsFileDatabase>)> {
+        let mut topic = self.topic;
+        let Some(id) = &topic.server_profile_id else {
+            return Ok((topic, None));
+        };
+        let profile = self
+            .profile
+            .filter(|profile| &profile.id == id && profile.server == topic.server)
+            .context("The saved server profile is unavailable. Check the topic settings.")?;
+        let database = trust.database(&profile)?;
+        topic.credential_id = profile.credential_id;
+        topic.auth = if topic.credential_id.is_some() {
+            Auth::Token
+        } else {
+            Auth::None
+        };
+        Ok((topic, database))
+    }
+}
+
+pub fn private_ca(server: &str, ca_file: Option<&str>) -> Result<Option<gio::TlsFileDatabase>> {
+    let Some(ca_file) = ca_file else {
+        return Ok(None);
+    };
+    inspect_ca(server, ca_file)?;
+    load_ca(Path::new(ca_file)).map(Some)
+}
+
+fn inspect_ca(server: &str, ca_file: &str) -> Result<Metadata> {
+    require_https(server)?;
+    let path = Path::new(ca_file);
+    if !path.is_absolute() {
+        bail!("Choose a local PEM certificate file.");
+    }
+    let metadata = path
+        .metadata()
+        .context("Could not open the private CA file.")?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        bail!("Choose a local PEM certificate file no larger than 1 MiB.");
+    }
+    Ok(metadata)
+}
+
+fn load_ca(path: &Path) -> Result<gio::TlsFileDatabase> {
+    if gio::TlsCertificate::list_new_from_file(path)
+        .context("Could not read the private CA certificates.")?
+        .is_empty()
+    {
+        bail!("The private CA file does not contain PEM certificates.");
+    }
+    gio::TlsFileDatabase::new(path).context("Could not load the private CA certificates.")
+}
+
+fn tls_session(timeout: u32, database: Option<&gio::TlsFileDatabase>) -> soup::Session {
+    let session = session(timeout);
+    if let Some(database) = database {
+        session.set_tls_database(Some(database));
+    }
+    session
+}
+
 async fn request(
     method: &str,
     url: &str,
     topic: &Topic,
+    token_override: Option<&str>,
     cancel: &gio::Cancellable,
 ) -> Result<soup::Message> {
     let message = soup::Message::new(method, url)?;
     message.add_flags(soup::MessageFlags::NO_REDIRECT);
     message.disable_feature(soup::AuthManager::static_type());
-    if topic.auth != Auth::None || topic.credential_id.is_some() {
+    if let Some(token) = token_override {
+        require_https(url)?;
+        if !valid_token(token) {
+            bail!("Enter a valid access token without spaces.");
+        }
+        message
+            .request_headers()
+            .expect("Soup request headers")
+            .replace("Authorization", &format!("Bearer {token}"));
+    } else if topic.auth != Auth::None || topic.credential_id.is_some() {
         require_https(url)?;
         let credential_id = topic
             .credential_id
             .as_deref()
             .ok_or_else(|| anyhow!("Set the credentials in topic settings."))?;
-        let secret = secrets::load(credential_id, cancel).await?;
+        let secret = match secrets::load(credential_id, cancel).await {
+            Err(secrets::LookupError::Missing) if topic.server_profile_id.is_some() => {
+                bail!(
+                    "The server’s access token is missing from the keyring. Update the profile in Servers."
+                );
+            }
+            result => result?,
+        };
         let authorization = match topic.auth {
             Auth::Basic => format!(
                 "Basic {}",
@@ -172,15 +306,34 @@ impl Publisher {
 
     pub async fn publish(
         &self,
+        target: Target,
+        trust: &TrustCache,
+        payload: &Payload,
+        cancel: &gio::Cancellable,
+    ) -> Result<(), PublishError> {
+        let (topic, database) = target
+            .resolve(trust)
+            .map_err(|error| PublishError::NotSent(error.to_string()))?;
+        let scoped = database
+            .as_ref()
+            .map(|database| tls_session(30, Some(database)));
+        let client = scoped.as_ref().unwrap_or(&self.0);
+        Self::send_on(client, &topic, payload, None, cancel).await
+    }
+
+    async fn send_on(
+        client: &soup::Session,
         topic: &Topic,
         payload: &Payload,
+        token_override: Option<&str>,
         cancel: &gio::Cancellable,
     ) -> Result<(), PublishError> {
         let deadline = Deadline::new(cancel, 30);
         let request = async {
             let server = normalize_server(&topic.server)?;
             validate_topic(&topic.topic)?;
-            let message = request("POST", &format!("{server}/"), topic, cancel).await?;
+            let message =
+                request("POST", &format!("{server}/"), topic, token_override, cancel).await?;
             #[derive(Serialize)]
             struct Publish<'a> {
                 topic: &'a str,
@@ -213,7 +366,7 @@ impl Publisher {
             Err(err) => return Err(PublishError::NotSent(err.to_string())),
             Ok(_) => unreachable!("cancellation was checked"),
         };
-        let outcome = match send(&self.0, &message, cancel).await {
+        let outcome = match send(client, &message, cancel).await {
             Ok(stream) => {
                 let result = match HttpError::from_message(&message) {
                     Some(error) if (400..500).contains(&error.code) && error.code != 408 => {
@@ -323,13 +476,21 @@ impl Frames {
     }
 }
 
+#[derive(Clone)]
 pub enum StreamEvent {
     Ready(Option<i64>),
-    Message(Value, usize, EventSource),
+    Activity,
+    Message {
+        value: Value,
+        bytes: usize,
+        source: EventSource,
+        observed_at: i64,
+    },
     Oversized,
     Replay(ReplayNotice),
 }
 
+#[derive(Clone)]
 pub enum ReplayNotice {
     Truncated,
     Deferred(ReplayCursor),
@@ -346,20 +507,24 @@ struct DeliveryBuffer {
 impl StreamEvent {
     fn wire_bytes(&self) -> usize {
         match self {
-            Self::Message(_, bytes, _) => *bytes,
+            Self::Message { bytes, .. } => *bytes,
             _ => 0,
         }
     }
 
     fn id(&self) -> Option<&str> {
         match self {
-            Self::Message(value, _, _) => value["id"].as_str(),
+            Self::Message { value, .. } => value["id"].as_str(),
             _ => None,
         }
     }
 }
 
 impl DeliveryBuffer {
+    fn fits(&self, event: &StreamEvent, byte_limit: usize) -> bool {
+        self.events.len() < BUFFER_EVENTS && self.bytes + event.wire_bytes() <= byte_limit
+    }
+
     fn push(&mut self, event: StreamEvent, byte_limit: usize) {
         self.bytes += event.wire_bytes();
         self.events.push_back(event);
@@ -398,34 +563,168 @@ enum Delivery {
     Replay { floor: Option<i64>, batch: u64 },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum StreamError {
+    #[error("{0}")]
     Permanent(String),
+    #[error("{0}")]
     Retry(String, u64),
+    #[error("The server rejected the replay cursor.")]
     CursorRejected,
 }
 
+#[derive(Clone)]
 pub struct SubscriptionClient {
+    database: Option<gio::TlsFileDatabase>,
+    sharing_disabled: Cell<bool>,
     session: soup::Session,
     topic: Topic,
     server: String,
 }
 
 impl SubscriptionClient {
-    pub fn new(topic: Topic) -> Result<Self> {
+    pub fn new(target: Target, trust: &TrustCache) -> Result<Self> {
+        let (topic, database) = target.resolve(trust)?;
         let server = normalize_server(&topic.server)?;
         validate_topic(&topic.topic)?;
         Ok(Self {
-            session: session(180),
+            session: tls_session(180, database.as_ref()),
+            database,
+            sharing_disabled: Cell::new(false),
             topic,
             server,
         })
+    }
+
+    pub async fn probe(&self, token_override: Option<&str>) -> Result<()> {
+        let cancel = gio::Cancellable::new();
+        let deadline = Deadline::new(&cancel, 12);
+        let result = async {
+            let url = format!("{}/{}/json?since=none", self.server, self.topic.topic);
+            let message = request("GET", &url, &self.topic, token_override, &cancel).await?;
+            let stream = send(&self.session, &message, &cancel)
+                .await
+                .map_err(|error| connection_error(&message, error))?;
+            let mut ready = false;
+            let result = self
+                .read_stream(
+                    &[self.topic.topic.as_str()],
+                    &stream,
+                    &message,
+                    &cancel,
+                    Delivery::Live,
+                    async |event| {
+                        if matches!(event, StreamEvent::Ready(_)) {
+                            ready = true;
+                            cancel.cancel();
+                        }
+                    },
+                )
+                .await;
+            close(&stream);
+            if ready {
+                return Ok(());
+            }
+            result?;
+            bail!("The server did not open an ntfy JSON stream for this topic.");
+        }
+        .await;
+        if deadline.expired() {
+            bail!("The connection test timed out waiting for an ntfy stream.");
+        }
+        result
+    }
+
+    pub async fn delivery_test(&self, token_override: Option<&str>) -> Result<String> {
+        let marker = format!("Hntfy delivery test {}", glib::uuid_string_random());
+        let payload = Payload {
+            title: "Hntfy delivery test".into(),
+            message: marker.clone(),
+            priority: 1,
+            tags: vec![crate::policies::DELIVERY_TEST_TAG.into()],
+        };
+        let cancel = gio::Cancellable::new();
+        let attempt = AttemptCancellation::new(&cancel);
+        let reader = &attempt.child;
+        let deadline = Deadline::new(&cancel, 20);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let listen = async {
+            let url = format!("{}/{}/json?since=none", self.server, self.topic.topic);
+            let request = request("GET", &url, &self.topic, token_override, reader).await?;
+            let stream = send(&self.session, &request, reader)
+                .await
+                .map_err(|error| connection_error(&request, error))?;
+            let mut ready = Some(ready_tx);
+            let mut received = false;
+            let response = self
+                .read_stream(
+                    &[self.topic.topic.as_str()],
+                    &stream,
+                    &request,
+                    reader,
+                    Delivery::Live,
+                    async |event| match event {
+                        StreamEvent::Ready(_) => {
+                            if let Some(ready) = ready.take() {
+                                let _ = ready.send(());
+                            }
+                        }
+                        StreamEvent::Message { value: event, .. }
+                            if event["event"] == "message"
+                                && event["message"].as_str() == Some(marker.as_str())
+                                && event["id"].as_str().is_some_and(valid_id) =>
+                        {
+                            received = true;
+                            reader.cancel();
+                        }
+                        _ => (),
+                    },
+                )
+                .await;
+            close(&stream);
+            if received {
+                Ok(true)
+            } else {
+                response.map(|()| false).map_err(anyhow::Error::from)
+            }
+        };
+        let publish = async {
+            if ready_rx.await.is_err() {
+                return None;
+            }
+            let result = Publisher::send_on(
+                &self.session,
+                &self.topic,
+                &payload,
+                token_override,
+                &cancel,
+            )
+            .await;
+            if matches!(
+                result,
+                Err(PublishError::NotSent(_) | PublishError::Rejected(_))
+            ) {
+                reader.cancel();
+            }
+            Some(result)
+        };
+        let (received, published) = futures_util::future::join(listen, publish).await;
+        match (received, published) {
+            (Ok(true), Some(Ok(()))) => Ok("The server accepted the test message and Hntfy received it.".into()),
+            (Ok(true), _) => Ok("Hntfy received the test message. The server’s publish reply could not be verified.".into()),
+            (_, Some(Ok(()))) => bail!("The server accepted the test message, but Hntfy did not receive it."),
+            (_, Some(Err(error))) => Err(error.into()),
+            (_, None) if deadline.expired() => bail!("The connection test timed out before sending a message."),
+            (Err(error), None) => Err(error),
+            (Ok(false), None) => bail!("The server closed the stream before the test could send a message."),
+        }
     }
 
     pub async fn stream(
         &self,
         cursor: &ReplayCursor,
         parent: &gio::Cancellable,
+        pool: &std::rc::Rc<LivePool>,
         emit: impl FnMut(StreamEvent),
     ) -> Result<(), StreamError> {
         let emit = RefCell::new(emit);
@@ -435,16 +734,29 @@ impl SubscriptionClient {
 
         // Subscribe first so messages published during recovery are covered, even when
         // the publisher disables server caching. Replay precedes the buffered live events.
-        let mut live = pin!(self.stream_from("none", Delivery::Live, parent, |event| {
+        let mut live = pin!(pool.stream(self, parent, |event| {
             if let StreamEvent::Ready(server_time) = event {
                 if let Some(opened) = opened.take() {
                     let _ = opened.send(server_time);
                 }
-            } else if let Some(buffer) = live_buffer.borrow_mut().as_mut() {
-                buffer.push(event, LIVE_BUFFER_BYTES);
-            } else {
-                emit.borrow_mut()(event);
+                return;
             }
+            let mut buffered = live_buffer.borrow_mut();
+            if let Some(buffer) = buffered.as_mut()
+                && buffer.fits(&event, LIVE_BUFFER_BYTES)
+            {
+                buffer.push(event, LIVE_BUFFER_BYTES);
+                return;
+            }
+            let mut emit = emit.borrow_mut();
+            // A long wait for replay must never evict a live-only message.
+            if let Some(buffer) = buffered.take() {
+                for event in buffer.events {
+                    emit(event);
+                }
+                emit(StreamEvent::Ready(None));
+            }
+            emit(event);
         }));
         let server_time = match select(live.as_mut(), ready).await {
             Either::Left((result, _)) => return result,
@@ -460,6 +772,7 @@ impl SubscriptionClient {
             }
             _ => cursor.clone(),
         };
+        let gate = pool.replay_gate(&self.server);
         let mut delay = 0;
         let mut backoff = 2;
         loop {
@@ -467,14 +780,19 @@ impl SubscriptionClient {
                 if delay > 0 {
                     glib::timeout_future(Duration::from_secs(delay)).await;
                 }
+                let _permit = gate.acquire().await;
                 let mut events = DeliveryBuffer::default();
-                self.poll(&cursor, parent, |event| {
-                    if !matches!(event, StreamEvent::Ready(_)) {
-                        events.push(event, REPLAY_BUFFER_BYTES);
-                    }
-                })
-                .await
-                .map(|()| events)
+                let result = self
+                    .poll(&cursor, parent, |event| {
+                        if !matches!(event, StreamEvent::Ready(_)) {
+                            events.push(event, REPLAY_BUFFER_BYTES);
+                        }
+                    })
+                    .await;
+                if let Err(StreamError::Retry(_, after)) = &result {
+                    gate.defer(*after);
+                }
+                result.map(|()| events)
             };
             let result = match select(live.as_mut(), pin!(poll)).await {
                 Either::Left((result, _)) => {
@@ -567,6 +885,24 @@ impl SubscriptionClient {
         parent: &gio::Cancellable,
         mut emit: impl FnMut(StreamEvent),
     ) -> Result<(), StreamError> {
+        self.stream_from_topics(
+            &[self.topic.topic.as_str()],
+            since,
+            delivery,
+            parent,
+            async |event| emit(event),
+        )
+        .await
+    }
+
+    async fn stream_from_topics(
+        &self,
+        topics: &[&str],
+        since: &str,
+        delivery: Delivery,
+        parent: &gio::Cancellable,
+        mut emit: impl AsyncFnMut(StreamEvent),
+    ) -> Result<(), StreamError> {
         let attempt = AttemptCancellation::new(parent);
         let cancel = &attempt.child;
         let suffix = if matches!(delivery, Delivery::Replay { .. }) {
@@ -576,10 +912,11 @@ impl SubscriptionClient {
         };
         let url = format!(
             "{}/{}/json?since={since}{suffix}",
-            self.server, self.topic.topic
+            self.server,
+            topics.join(",")
         );
         let deadline = Deadline::new(cancel, 30);
-        let message = request("GET", &url, &self.topic, cancel).await;
+        let message = request("GET", &url, &self.topic, None, cancel).await;
         let timed_out = deadline.expired();
         drop(deadline);
         if parent.is_cancelled() {
@@ -593,7 +930,10 @@ impl SubscriptionClient {
         }
         let message = message.map_err(request_failure)?;
 
-        let mut deadline = Some(Deadline::new(cancel, 30));
+        let mut deadline = Some(Deadline::new(
+            cancel,
+            if topics.len() > 1 { 12 } else { 30 },
+        ));
         let result = match send(&self.session, &message, cancel).await {
             Ok(stream) => {
                 if matches!(delivery, Delivery::Replay { floor: Some(_), .. })
@@ -603,19 +943,22 @@ impl SubscriptionClient {
                     return Err(StreamError::CursorRejected);
                 }
                 let result = self
-                    .read_stream(&stream, &message, cancel, delivery, |event| {
+                    .read_stream(topics, &stream, &message, cancel, delivery, async |event| {
                         if matches!(delivery, Delivery::Live)
                             && matches!(event, StreamEvent::Ready(_))
                         {
                             deadline.take();
                         }
-                        emit(event);
+                        emit(event).await;
                     })
                     .await;
                 close(&stream);
                 result
             }
-            Err(error) => Err(StreamError::Retry(error.to_string(), 0)),
+            Err(error) => Err(StreamError::Retry(
+                connection_error(&message, error).to_string(),
+                0,
+            )),
         };
         if parent.is_cancelled() {
             return Ok(());
@@ -631,11 +974,12 @@ impl SubscriptionClient {
 
     async fn read_stream(
         &self,
+        topics: &[&str],
         stream: &gio::InputStream,
         message: &soup::Message,
         cancel: &gio::Cancellable,
         delivery: Delivery,
-        mut emit: impl FnMut(StreamEvent),
+        mut emit: impl AsyncFnMut(StreamEvent),
     ) -> Result<(), StreamError> {
         if let Some(err) = HttpError::from_message(message) {
             return Err(if err.permanent() {
@@ -660,7 +1004,7 @@ impl SubscriptionClient {
             .and_then(|headers| headers.one("X-Messages-Truncated"))
             .is_some_and(|value| value.trim() == "1")
         {
-            emit(StreamEvent::Replay(ReplayNotice::Truncated));
+            emit(StreamEvent::Replay(ReplayNotice::Truncated)).await;
         }
         let mut frames = Frames::default();
         let mut ready = false;
@@ -680,11 +1024,41 @@ impl SubscriptionClient {
                     0,
                 ));
             }
-            frames.receive(&bytes, |frame| {
-                validate_frame(&self.topic.topic, &mut ready, delivery, frame, &mut emit)
-            })?;
+            let mut events = Vec::new();
+            let result = frames.receive(&bytes, |frame| {
+                if topics.len() == 1 {
+                    validate_frame(topics[0], &mut ready, delivery, frame, |event| {
+                        events.push(event)
+                    })
+                } else {
+                    shared_live::validate(topics, &mut ready, frame, |event| events.push(event))
+                }
+            });
+            // Await bounded downstream queues before reading more bytes from the socket.
+            for event in events {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                emit(event).await;
+            }
+            result?;
         }
         Ok(())
+    }
+}
+
+fn connection_error(message: &soup::Message, error: glib::Error) -> anyhow::Error {
+    let flags = message.tls_peer_certificate_errors();
+    if flags.contains(gio::TlsCertificateFlags::BAD_IDENTITY) {
+        anyhow!("The TLS certificate does not match the server hostname.")
+    } else if flags.contains(gio::TlsCertificateFlags::EXPIRED) {
+        anyhow!("The server’s TLS certificate has expired.")
+    } else if flags.contains(gio::TlsCertificateFlags::UNKNOWN_CA) {
+        anyhow!("The server’s TLS certificate authority is not trusted.")
+    } else if !flags.is_empty() || error.matches(gio::TlsError::BadCertificate) {
+        anyhow!("The server’s TLS certificate could not be verified.")
+    } else {
+        error.into()
     }
 }
 
@@ -745,6 +1119,9 @@ fn validate_frame(
     if incoming_topic != Some(topic) {
         return Ok(());
     }
+    if matches!(delivery, Delivery::Live) && kind == Some("keepalive") {
+        emit(StreamEvent::Activity);
+    }
     // Older servers can return their whole cache when a cursor ID expires.
     let before_floor = matches!(delivery, Delivery::Replay { floor: Some(floor), .. }
         if event["time"].as_i64().is_some_and(|time| time < floor));
@@ -753,7 +1130,12 @@ fn validate_frame(
             Delivery::Live => EventSource::Live,
             Delivery::Replay { batch, .. } => EventSource::Replay(batch),
         };
-        emit(StreamEvent::Message(event, bytes, source));
+        emit(StreamEvent::Message {
+            value: event,
+            bytes,
+            source,
+            observed_at: now(),
+        });
     }
     Ok(())
 }
@@ -761,6 +1143,45 @@ fn validate_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_credentials_are_resolved_only_for_the_exact_server() {
+        let profile = ServerProfile {
+            id: "profile".into(),
+            name: "Private".into(),
+            server: "https://example.net/ntfy".into(),
+            credential_id: Some("keyring-id".into()),
+            ca_file: None,
+            alerts: Default::default(),
+            history_days: 0,
+        };
+        let topic = Topic {
+            server: profile.server.clone(),
+            server_profile_id: Some(profile.id.clone()),
+            ..Topic::default()
+        };
+        let (resolved, _) = Target {
+            topic: topic.clone(),
+            profile: Some(profile.clone()),
+        }
+        .resolve(&TrustCache::default())
+        .unwrap();
+        assert_eq!(resolved.auth, Auth::Token);
+        assert_eq!(resolved.credential_id.as_deref(), Some("keyring-id"));
+        let other_path = Topic {
+            server: "https://example.net/other".into(),
+            ..topic
+        };
+        assert!(
+            Target {
+                topic: other_path,
+                profile: Some(profile)
+            }
+            .resolve(&TrustCache::default())
+            .is_err()
+        );
+    }
+
     #[test]
     fn framing_reports_oversized_lines_and_recovers() {
         let mut frames = Frames::default();
@@ -856,15 +1277,17 @@ mod tests {
             |event| notices.push(event),
         )
         .unwrap();
-        assert!(matches!(
-            notices.as_slice(),
-            [StreamEvent::Message(_, _, _)]
-        ));
+        assert!(matches!(notices.as_slice(), [StreamEvent::Message { .. }]));
     }
 
     #[test]
     fn replay_drains_before_live_and_prefers_live_order_for_overlap() {
-        let event = |id| StreamEvent::Message(serde_json::json!({"id": id}), 20, EventSource::Live);
+        let event = |id| StreamEvent::Message {
+            value: serde_json::json!({"id": id}),
+            bytes: 20,
+            source: EventSource::Live,
+            observed_at: 0,
+        };
         let mut replay = DeliveryBuffer::default();
         let mut live = DeliveryBuffer::default();
         replay.push(event("old"), 100);

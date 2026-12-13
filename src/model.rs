@@ -1,3 +1,4 @@
+use crate::policies::{AlertRules, HeartbeatLog, HeartbeatWatch};
 use anyhow::{Result, bail};
 use glib::{Uri, UriFlags};
 use percent_encoding::percent_decode_str;
@@ -63,6 +64,7 @@ pub struct Settings {
     pub quiet: bool,
     pub background: bool,
     pub appearance: Appearance,
+    pub default_server: String,
 }
 
 impl Default for Settings {
@@ -71,8 +73,22 @@ impl Default for Settings {
             quiet: false,
             background: true,
             appearance: Appearance::System,
+            default_server: DEFAULT_SERVER.into(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerProfile {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub credential_id: Option<String>,
+    pub ca_file: Option<String>,
+    #[serde(default)]
+    pub alerts: AlertRules,
+    #[serde(default)]
+    pub history_days: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +101,8 @@ pub struct Topic {
     pub auth: Auth,
     pub username: String,
     pub credential_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_profile_id: Option<String>,
     pub muted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted_until: Option<i64>,
@@ -92,6 +110,9 @@ pub struct Topic {
     pub priority: u8,
     pub created: i64,
     pub import_cache: bool,
+    pub alerts: AlertRules,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<HeartbeatWatch>,
 }
 
 impl Default for Topic {
@@ -104,12 +125,15 @@ impl Default for Topic {
             auth: Auth::None,
             username: String::new(),
             credential_id: None,
+            server_profile_id: None,
             muted: false,
             muted_until: None,
             preview: true,
             priority: 1,
             created: 0,
             import_cache: false,
+            alerts: AlertRules::default(),
+            heartbeat: None,
         }
     }
 }
@@ -166,6 +190,9 @@ pub struct History {
     pub clock_skew: Option<i64>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub(crate) sequence_actions: Arc<HashMap<String, SequenceAction>>,
+    pub heartbeat: HeartbeatLog,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_retention_anchor: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +227,7 @@ impl Message {
             id: self.id.clone(),
             sequence: self.sequence.clone(),
             time: self.time,
+            retention_time: self.retention_time,
             title: self.title.clone(),
             body: String::new(),
             body_preview,
@@ -229,6 +257,8 @@ pub struct Message {
     pub id: String,
     pub sequence: String,
     pub time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_time: Option<i64>,
     pub title: String,
     pub body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +280,7 @@ impl Default for Message {
             id: String::new(),
             sequence: String::new(),
             time: 0,
+            retention_time: None,
             title: String::new(),
             body: String::new(),
             body_preview: None,
@@ -528,6 +559,14 @@ pub enum EventChange {
     Recorded,
 }
 
+pub fn event_tags(event: &Value) -> impl Iterator<Item = &str> + Clone {
+    event["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
 pub fn apply_event(
     subscription: &mut Subscription,
     event: &Value,
@@ -617,12 +656,9 @@ pub fn apply_event(
             changed: existing.is_some(),
         });
     }
-    let tags = event["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let tags = event_tags(event)
         .take(10)
-        .map(|tag| event_text(tag, 48))
+        .map(|tag| clean(tag, 48))
         .filter(|tag| !tag.is_empty())
         .collect();
     let actions = event["actions"]
@@ -652,6 +688,10 @@ pub fn apply_event(
         id: id.to_owned(),
         sequence,
         time: event_time,
+        retention_time: Some(match source {
+            EventSource::Live => time,
+            EventSource::Replay(_) => event_time.min(time),
+        }),
         title: event_text(&event["title"], 512),
         body: body.replace('\0', ""),
         body_preview: None,

@@ -1,8 +1,10 @@
 use crate::{
     history_db,
     model::{
-        EventChange, EventSource, History, Settings, Subscription, Topic, apply_event, valid_id,
+        EventChange, EventSource, History, ServerProfile, Settings, Subscription, Topic,
+        apply_event, event_tags, valid_id,
     },
+    policies::{HeartbeatLog, retention_cutoff},
     transport::ReplayNotice,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -32,6 +34,7 @@ pub enum Cleanup {
 #[derive(Default)]
 pub struct State {
     pub settings: Settings,
+    pub servers: Vec<ServerProfile>,
     pub subscriptions: Vec<Subscription>,
     pub cleanup: Vec<Cleanup>,
     version: u8,
@@ -43,6 +46,8 @@ struct SavedState {
     version: u8,
     #[serde(default)]
     settings: Settings,
+    #[serde(default)]
+    servers: Vec<ServerProfile>,
     subscriptions: Vec<Subscription>,
     #[serde(default)]
     cleanup: Vec<Cleanup>,
@@ -52,6 +57,7 @@ struct SavedState {
 pub struct Manifest {
     version: u8,
     pub settings: Settings,
+    pub servers: Vec<ServerProfile>,
     pub subscriptions: Vec<Topic>,
     pub cleanup: Vec<Cleanup>,
 }
@@ -61,6 +67,7 @@ impl State {
         Manifest {
             version: PROFILE_VERSION,
             settings: self.settings.clone(),
+            servers: self.servers.clone(),
             subscriptions: self
                 .subscriptions
                 .iter()
@@ -111,6 +118,7 @@ impl State {
             })
             .collect();
         self.settings = manifest.settings;
+        self.servers = manifest.servers;
         self.cleanup = manifest.cleanup;
         self.version = PROFILE_VERSION;
         self.rebuild_index();
@@ -261,6 +269,7 @@ impl Storage {
         manifest.cleanup.retain(|job| jobs.insert(job.clone()));
         let mut state = State {
             settings: manifest.settings,
+            servers: manifest.servers,
             subscriptions: manifest.subscriptions,
             cleanup: manifest.cleanup,
             version: manifest.version,
@@ -455,6 +464,37 @@ struct HistoryWarning {
     message: String,
     blocked: bool,
     incompatible: bool,
+}
+
+fn prune_expired(subscription: &mut Subscription, days: u16, time: i64) -> (bool, Vec<String>) {
+    let Some(cutoff) = retention_cutoff(days, time) else {
+        return (false, Vec::new());
+    };
+    let history = &mut subscription.history;
+    // Old messages only carry server timestamps. Persist one upper bound for
+    // those dates so reopening a profile cannot keep extending future dates.
+    let migrated = history.legacy_retention_anchor.is_none()
+        && history
+            .messages
+            .iter()
+            .any(|message| message.retention_time.is_none() && message.time > time);
+    if migrated {
+        history.legacy_retention_anchor = Some(time);
+    }
+    let anchor = history.legacy_retention_anchor.unwrap_or(time);
+    let mut expired = Vec::new();
+    history.messages.retain(|message| {
+        let retention_time = message
+            .retention_time
+            .unwrap_or_else(|| message.time.min(anchor));
+        if retention_time < cutoff {
+            expired.push(subscription.config.notification_id(message));
+            false
+        } else {
+            true
+        }
+    });
+    (migrated || !expired.is_empty(), expired)
 }
 
 pub enum ReadChange {
@@ -725,16 +765,76 @@ impl Profile {
         event: &serde_json::Value,
         time: i64,
         source: EventSource,
-    ) -> Option<(EventChange, Topic, bool)> {
+    ) -> Option<(EventChange, Topic, bool, Vec<String>)> {
         if self.incompatible_history(id) {
             return None;
         }
         let mut state = self.state.borrow_mut();
         let quiet = state.settings.quiet;
+        let server = &state.find(id)?.config.server;
+        let days = state
+            .servers
+            .iter()
+            .find(|profile| &profile.server == server)
+            .map_or(0, |profile| profile.history_days);
         let subscription = state.find_mut(id)?;
         let change = apply_event(subscription, event, time, source)?;
+        if let EventChange::Received { message, .. } = &change
+            && let Some(watch) = &subscription.config.heartbeat
+            && watch.schedule.matches(event_tags(event))
+        {
+            watch.record(
+                &mut subscription.history.heartbeat,
+                message.retention_time.unwrap_or(time),
+            );
+        }
+        let (_, expired) = prune_expired(subscription, days, time);
         self.dirty.borrow_mut().insert(id.to_owned());
-        Some((change, subscription.config.clone(), quiet))
+        Some((change, subscription.config.clone(), quiet, expired))
+    }
+
+    pub fn expire_history(&self, time: i64) -> Vec<(String, Vec<String>)> {
+        let mut state = self.state.borrow_mut();
+        let limits: HashMap<_, _> = state
+            .servers
+            .iter()
+            .filter(|profile| profile.history_days > 0)
+            .map(|profile| (profile.server.clone(), profile.history_days))
+            .collect();
+        let mut expired = Vec::new();
+        for subscription in &mut state.subscriptions {
+            if let Some(&days) = limits.get(&subscription.config.server)
+                && !self.incompatible_history(&subscription.config.id)
+            {
+                let (needs_save, notifications) = prune_expired(subscription, days, time);
+                if needs_save {
+                    let id = subscription.config.id.clone();
+                    self.dirty.borrow_mut().insert(id.clone());
+                    expired.push((id, notifications));
+                }
+            }
+        }
+        expired
+    }
+
+    pub fn mark_heartbeat_alerted(&self, id: &str, watch_id: &str, deadline: i64) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(sub) = state.find_mut(id) else {
+            return false;
+        };
+        let log = &mut sub.history.heartbeat;
+        if log.watch_id != watch_id {
+            *log = HeartbeatLog {
+                watch_id: watch_id.into(),
+                ..HeartbeatLog::default()
+            };
+        }
+        if log.alerted_deadline == Some(deadline) {
+            return false;
+        }
+        log.alerted_deadline = Some(deadline);
+        self.dirty.borrow_mut().insert(id.into());
+        true
     }
 
     pub fn set_message_read(&self, id: &str, message: &str, read: bool) -> Option<ReadChange> {
@@ -860,6 +960,99 @@ mod tests {
 
     fn write_sample_profile(store: &Storage) {
         fs::write(store.manifest_path(), r#"{"version":2,"subscriptions":[{"id":"good","topic":"good"},{"id":"other","topic":"other"}]}"#)
+            .unwrap();
+    }
+
+    #[test]
+    fn retention_expires_only_the_configured_server_and_keeps_replay_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::new(directory.path().join("profile"));
+        let profile = Profile::new(storage.clone());
+        profile.open().unwrap();
+        let time = 2_000_000;
+        let server = "https://private.example".to_owned();
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| context.block_on(async {
+            profile.commit(|manifest| {
+                manifest.servers.push(ServerProfile {
+                    id: "profile".into(), name: "Private".into(), server: server.clone(),
+                    credential_id: None, ca_file: None, alerts: Default::default(), history_days: 1,
+                });
+                for (id, server) in [("aged", server.as_str()), ("other", "https://other.example")] {
+                    manifest.subscriptions.push(Topic { id: id.into(), server: server.into(), topic: "alerts".into(), ..Topic::default() });
+                }
+                Ok(())
+            }).await.unwrap();
+            let old = json!({"event":"message","topic":"alerts","id":"expired","time":time-90_000,"message":"Old body"});
+            let current = json!({"event":"message","topic":"alerts","id":"current","time":time,"message":"New body"});
+            assert_eq!(profile.receive("aged", &old, time, EventSource::Replay(1)).unwrap().3, ["aged:expired"]);
+            assert!(profile.receive("other", &old, time, EventSource::Replay(1)).unwrap().3.is_empty());
+            profile.receive("aged", &current, time, EventSource::Live).unwrap();
+            let future = json!({"event":"message","topic":"alerts","id":"future","time":time+172_800,"message":"Future server clock"});
+            assert!(profile.receive("aged", &future, time, EventSource::Live).unwrap().3.is_empty());
+            assert!(profile.receive("aged", &old, time, EventSource::Replay(2)).is_none());
+            profile.flush_history().await.unwrap();
+
+            let disk = storage.load().unwrap().0;
+            let saved = &disk.find("aged").unwrap().history.messages;
+            assert!(saved.iter().any(|message| message.id == "current"));
+            assert_eq!(saved.iter().find(|message| message.id == "future").unwrap().retention_time, Some(time));
+            assert_eq!(disk.find("other").unwrap().history.messages[0].id, "expired");
+            let expired = profile.expire_history(time+86_401);
+            assert_eq!(expired.len(), 1);
+            assert_eq!(expired[0].0, "aged");
+            assert_eq!(expired[0].1.len(), 2);
+            profile.flush_history().await.unwrap();
+            let disk = storage.load().unwrap().0;
+            let history = &disk.find("aged").unwrap().history;
+            assert!(history.messages.is_empty());
+            assert_eq!(history.last_time,time+172_800);
+        })).unwrap();
+    }
+
+    #[test]
+    fn legacy_future_dates_do_not_extend_retention_after_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::new(directory.path().join("profile"));
+        storage.ensure_directory().unwrap();
+        let time = 2_000_000;
+        let mut subscription = Subscription {
+            config: Topic {
+                id: "legacy".into(),
+                ..Topic::default()
+            },
+            history: History {
+                messages: vec![Arc::new(crate::model::Message {
+                    id: "future".into(),
+                    time: time + 172_800,
+                    body: "Existing message body".into(),
+                    ..Default::default()
+                })],
+                ..History::default()
+            },
+        };
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let path = storage.history_database_path("legacy").unwrap();
+                    storage
+                        .save_history("legacy", subscription.history.clone())
+                        .await
+                        .unwrap();
+                    subscription.history = history_db::load(&path).unwrap();
+                    assert_eq!(prune_expired(&mut subscription, 1, time), (true, vec![]));
+                    storage
+                        .save_history("legacy", subscription.history.clone())
+                        .await
+                        .unwrap();
+                    subscription.history = history_db::load(&path).unwrap();
+                    assert_eq!(
+                        prune_expired(&mut subscription, 1, time + 86_401),
+                        (true, vec!["legacy:future".into()])
+                    );
+                })
+            })
             .unwrap();
     }
 
@@ -1049,6 +1242,7 @@ mod tests {
         fs::write(store.manifest_path(), r#"{"version":1,"settings":{"quiet":true},"subscriptions":[{"id":"topic-a","topic":"alerts","server":"https://example.net","auth":"token","credentialId":"secret-id","seen":["test"],"lastTime":33,"messages":[{"id":"test","body":"Existing message","time":33}]}]}"#).unwrap();
         let state = store.load().unwrap().0;
         assert!(state.version == 1 && state.settings.quiet && state.settings.background);
+        assert_eq!(state.settings.default_server, crate::model::DEFAULT_SERVER);
         assert_eq!(
             state.subscriptions[0].config.credential_id.as_deref(),
             Some("secret-id")

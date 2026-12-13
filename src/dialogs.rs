@@ -1,9 +1,10 @@
 use crate::{
     app::{App, TopicEdit},
     model::{
-        Appearance, Attempt, Auth, DEFAULT_MESSAGE_BYTES, DEFAULT_SERVER, MAX_DRAFT_BYTES,
-        PRIORITIES, Payload, Settings, Topic, normalize_server, topic_endpoint,
+        Appearance, Attempt, Auth, DEFAULT_MESSAGE_BYTES, MAX_DRAFT_BYTES, PRIORITIES, Payload,
+        Settings, Topic, normalize_server, topic_endpoint,
     },
+    policies::{AlertRules, WatchSchedule},
     transport::PublishError,
     widgets::*,
     window::View,
@@ -126,20 +127,24 @@ impl Form {
         self.error.set_visible(true);
     }
 
-    fn finish(&self, result: Result<()>) -> bool {
+    fn end(&self) {
         self.spinner.stop();
         self.spinner.set_visible(false);
         self.busy.set(false);
+        self.content.set_sensitive(true);
+        self.primary.set_sensitive(true);
+        self.cancel.set_sensitive(true);
+        self.cancel.set_label("Cancel");
+        self.dialog.set_can_close(!self.guards_close);
+        if let Some(widget) = self.last_focus.upgrade() {
+            widget.grab_focus();
+        }
+    }
+
+    fn finish(&self, result: Result<()>) -> bool {
+        self.end();
         if let Err(error) = result {
             self.error(&error.to_string());
-            self.content.set_sensitive(true);
-            self.primary.set_sensitive(true);
-            self.cancel.set_sensitive(true);
-            self.cancel.set_label("Cancel");
-            self.dialog.set_can_close(!self.guards_close);
-            if let Some(widget) = self.last_focus.upgrade() {
-                widget.grab_focus();
-            }
             false
         } else {
             self.dialog.force_close();
@@ -202,7 +207,105 @@ pub async fn history_save_failed(
     }
 }
 
-const AUTH_NAMES: [&str; 3] = ["Public topic", "Access token", "Username and password"];
+mod servers;
+pub(crate) use servers::servers;
+
+fn append_alert_rules(parent: &gtk::Box, current: &AlertRules) -> AlertFields {
+    let (start, end) = current
+        .quiet_hours
+        .as_ref()
+        .map_or_else(Default::default, |hours| hours.labels());
+    let fields = AlertFields {
+        inbox_tags: adw::EntryRow::builder()
+            .title("Inbox-only tags")
+            .text(current.inbox_tags.join(", "))
+            .build(),
+        start: adw::EntryRow::builder()
+            .title("Quiet hours start (HH:MM)")
+            .text(start)
+            .build(),
+        end: adw::EntryRow::builder()
+            .title("Quiet hours end (HH:MM)")
+            .text(end)
+            .build(),
+    };
+    let section = adw::ExpanderRow::builder()
+        .title("Notification rules")
+        .subtitle("Comma-separated tags and optional local quiet hours")
+        .build();
+    section.add_row(&fields.inbox_tags);
+    section.add_row(&fields.start);
+    section.add_row(&fields.end);
+    group(parent, "", &[section.upcast_ref()]);
+    fields
+}
+
+struct AlertFields {
+    inbox_tags: adw::EntryRow,
+    start: adw::EntryRow,
+    end: adw::EntryRow,
+}
+
+impl AlertFields {
+    fn value(&self) -> Result<AlertRules> {
+        AlertRules::parse(
+            &self.inbox_tags.text(),
+            &self.start.text(),
+            &self.end.text(),
+        )
+    }
+}
+
+fn append_heartbeat(parent: &gtk::Box, current: Option<&WatchSchedule>) -> WatchFields {
+    let fields = WatchFields {
+        due: adw::EntryRow::builder()
+            .title("Daily deadline (HH:MM)")
+            .text(current.map_or_else(String::new, WatchSchedule::time_label))
+            .build(),
+        grace: adw::SpinRow::with_range(0.0, 720.0, 1.0),
+        tag: adw::EntryRow::builder()
+            .title("Required tag (optional)")
+            .text(current.map_or("", |watch| &watch.tag))
+            .build(),
+    };
+    fields.grace.set_title("Grace period (minutes)");
+    fields
+        .grace
+        .set_value(f64::from(current.map_or(15, |watch| watch.grace)));
+    let section = adw::ExpanderRow::builder()
+        .title("Heartbeat watch")
+        .subtitle("Daily check-in using local time. Clear the deadline to turn it off.")
+        .build();
+    section.add_row(&fields.due);
+    section.add_row(&fields.grace);
+    section.add_row(&fields.tag);
+    group(parent, "", &[section.upcast_ref()]);
+    fields
+}
+
+struct WatchFields {
+    due: adw::EntryRow,
+    grace: adw::SpinRow,
+    tag: adw::EntryRow,
+}
+
+impl WatchFields {
+    fn value(&self) -> Result<Option<WatchSchedule>> {
+        WatchSchedule::parse(
+            &self.due.text(),
+            self.grace.value() as u16,
+            &self.tag.text(),
+        )
+    }
+}
+
+const SAVED_PROFILE: u32 = 3;
+const AUTH_NAMES: [&str; 4] = [
+    "Public topic",
+    "Access token",
+    "Username and password",
+    "Saved server profile",
+];
 
 struct TopicFields {
     previous: Option<Topic>,
@@ -222,6 +325,7 @@ struct TopicFields {
     manual_server: RefCell<String>,
     setting_server: Cell<bool>,
     credential_server: RefCell<Option<String>>,
+    profile_server: RefCell<Option<String>>,
 }
 
 impl TopicFields {
@@ -250,6 +354,16 @@ impl TopicFields {
     }
 
     fn check_credential_server(&self) {
+        if self.auth.selected() == SAVED_PROFILE
+            && self.profile_server.borrow().as_ref().is_some_and(|server| {
+                normalize_server(&self.server.text()).as_ref().ok() != Some(server)
+            })
+        {
+            self.auth.set_selected(0);
+            self.credential_notice
+                .set_label("Saved profile cleared because the server changed.");
+            self.credential_notice.set_visible(true);
+        }
         if !self.secret.text().is_empty()
             && *self.credential_server.borrow() != self.effective_server()
         {
@@ -257,6 +371,8 @@ impl TopicFields {
             if self.previous.is_none() {
                 self.username.set_text("");
             }
+            self.credential_notice
+                .set_label("Credentials cleared because the server changed.");
             self.credential_notice.set_visible(true);
         }
     }
@@ -280,7 +396,7 @@ impl TopicFields {
             field.to_owned()
         });
         self.access
-            .set_subtitle(AUTH_NAMES[self.auth.selected().min(2) as usize]);
+            .set_subtitle(AUTH_NAMES[self.auth.selected().min(SAVED_PROFILE) as usize]);
     }
 
     fn connect(self: &Rc<Self>) {
@@ -333,6 +449,10 @@ impl TopicFields {
         let weak = Rc::downgrade(self);
         self.auth.connect_selected_notify(move |_| {
             if let Some(fields) = weak.upgrade() {
+                let profile_server = (fields.auth.selected() == SAVED_PROFILE)
+                    .then(|| normalize_server(&fields.server.text()).ok())
+                    .flatten();
+                fields.profile_server.replace(profile_server);
                 fields.secret.set_text("");
                 if fields.auth() != Auth::None
                     && let Some(upgrade) = &fields.upgrade
@@ -344,12 +464,15 @@ impl TopicFields {
         });
     }
 
-    fn values(&self) -> TopicEdit {
+    fn values(&self, alerts: AlertRules, heartbeat: Option<WatchSchedule>) -> TopicEdit {
         TopicEdit {
+            alerts,
+            heartbeat,
             server: self.server.text().into(),
             topic: self.topic.text().into(),
             name: self.name.text().into(),
             auth: self.auth(),
+            use_server_profile: self.auth.selected() == SAVED_PROFILE,
             upgrade: self
                 .upgrade
                 .as_ref()
@@ -365,7 +488,7 @@ impl TopicFields {
     }
 }
 
-pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>) {
+pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>, suggested_server: Option<&str>) {
     let editing = previous.is_some();
     let form = Form::new(
         &view.window,
@@ -380,8 +503,31 @@ pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>) {
         false,
     );
     let old = previous.as_ref();
-    let server = old.map_or(DEFAULT_SERVER, |topic| &topic.server);
-    let auth = old.map_or(Auth::None, |topic| topic.auth);
+    let server = old.map_or_else(
+        || {
+            suggested_server.map_or_else(
+                || app.profile.state().settings.default_server.clone(),
+                str::to_owned,
+            )
+        },
+        |topic| topic.server.clone(),
+    );
+    let use_saved = old.map_or_else(
+        || {
+            app.profile
+                .state()
+                .servers
+                .iter()
+                .any(|profile| profile.server == server)
+        },
+        |topic| topic.server_profile_id.is_some(),
+    );
+    let auth = if use_saved {
+        SAVED_PROFILE
+    } else {
+        old.map_or(Auth::None, |topic| topic.auth) as u32
+    };
+    let profile_server = use_saved.then(|| server.clone());
     let row = |title: &str, text: &str| {
         adw::EntryRow::builder()
             .title(title)
@@ -391,23 +537,23 @@ pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>) {
     };
     let upgrade = old
         .filter(|topic| topic.server.starts_with("http://"))
-        .map(|_| {
+        .map(|topic| {
             adw::SwitchRow::builder()
                 .title("Switch this server to HTTPS")
                 .subtitle("Keep your topic and local message history.")
-                .active(auth != Auth::None)
+                .active(topic.auth != Auth::None)
                 .build()
         });
     let fields = Rc::new(TopicFields {
         previous: previous.clone(),
-        server: row("Server URL", server),
+        server: row("Server URL", &server),
         topic: row(
             "Topic name or full URL",
             old.map_or("", |topic| &topic.topic),
         ),
         upgrade,
         name: row("Display name", old.map_or("", |topic| &topic.name)),
-        auth: combo("Method", &AUTH_NAMES, auth as u32),
+        auth: combo("Method", &AUTH_NAMES, auth),
         username: row("Username", old.map_or("", |topic| &topic.username)),
         secret: adw::PasswordEntryRow::builder()
             .title("Access token")
@@ -415,7 +561,7 @@ pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>) {
             .build(),
         access: adw::ExpanderRow::builder()
             .title("Authentication")
-            .expanded(editing && auth != Auth::None)
+            .expanded(editing && auth != Auth::None as u32)
             .build(),
         import: adw::SwitchRow::builder()
             .title("Import cached messages")
@@ -440,9 +586,10 @@ pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>) {
             "Credentials cleared because the server changed.",
             &["caption", "dim-label"],
         ),
-        manual_server: RefCell::new(server.to_owned()),
+        manual_server: RefCell::new(server),
         setting_server: Cell::new(false),
         credential_server: RefCell::new(None),
+        profile_server: RefCell::new(profile_server),
     });
     fields.credential_notice.set_visible(false);
     wrap(&fields.credential_notice);
@@ -500,6 +647,15 @@ pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>) {
         );
         form.content.append(&fields.credential_notice);
     }
+    let default_alerts = AlertRules::default();
+    let alert_fields = append_alert_rules(
+        &form.content,
+        old.map_or(&default_alerts, |topic| &topic.alerts),
+    );
+    let watch = append_heartbeat(
+        &form.content,
+        old.and_then(|topic| topic.heartbeat.as_ref().map(|watch| &watch.schedule)),
+    );
     fields.connect();
     fields.update_auth();
     if let Some(existing) = previous {
@@ -551,7 +707,16 @@ pub fn topic(app: &Rc<App>, view: &View, previous: Option<Topic>) {
         let (Some(form), Some(app)) = (weak_form.upgrade(), weak.upgrade()) else {
             return;
         };
-        let values = controls.values();
+        let values = match alert_fields
+            .value()
+            .and_then(|alerts| watch.value().map(|watch| controls.values(alerts, watch)))
+        {
+            Ok(values) => values,
+            Err(error) => {
+                form.error(&error.to_string());
+                return;
+            }
+        };
         let previous = controls.previous.clone();
         submit(&app, &form, false, {
             let app = app.clone();
@@ -583,8 +748,19 @@ fn submit(
 }
 
 pub fn preferences(app: &Rc<App>, view: &View) {
-    let form = Form::new(&view.window, "Preferences", "Save", 480, 415, false);
+    let form = Form::new(&view.window, "Preferences", "Save", 480, 480, false);
     let settings = app.profile.state().settings.clone();
+    let default_server = adw::EntryRow::builder()
+        .title("Default server URL")
+        .text(&settings.default_server)
+        .activates_default(true)
+        .build();
+    let subscriptions = adw::PreferencesGroup::builder()
+        .title("Subscriptions")
+        .description("Used for new topics. Clear the field to use ntfy.sh.")
+        .build();
+    subscriptions.add(&default_server);
+    form.content.append(&subscriptions);
     let appearance = combo(
         "Appearance",
         &Appearance::OPTIONS.map(Appearance::label),
@@ -620,6 +796,7 @@ pub fn preferences(app: &Rc<App>, view: &View) {
             return;
         };
         let settings = Settings {
+            default_server: default_server.text().into(),
             quiet: quiet.is_active(),
             background: background.is_active(),
             appearance: Appearance::OPTIONS
@@ -667,7 +844,7 @@ pub fn publish(app: &Rc<App>, view: &View) {
         .map(|sub| sub.config.clone())
         .collect();
     if targets.is_empty() {
-        topic(app, view, None);
+        topic(app, view, None, None);
         return;
     }
     let form = Form::new(&view.window, "Publish message", "Send", 520, 490, true);
