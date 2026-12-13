@@ -131,6 +131,16 @@ channel="$scratch/channel"
 bash packaging/sign-channel.sh "$scratch/0.2.0" "$scratch/release.key" "$scratch/release.pub" "$channel" >/dev/null
 cp -- "$channel/stable.meta" "$scratch/good-channel"
 cp -- "$channel/stable.meta.minisig" "$scratch/good-channel.minisig"
+
+bash packaging/install.sh --user --public-key "$key" --version 0.1.0 --offline "$scratch/0.1.0"
+[[ $(bash packaging/install.sh --check --public-key "$key") == '0.2.0' ]]
+[[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.1.0' ]]
+reject 'available update changed' \
+    bash packaging/install.sh --user --public-key "$key" --expect-version 0.1.0
+[[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.1.0' ]]
+bash packaging/install.sh --user --public-key "$key" --expect-version 0.2.0
+[[ $("$HOME/.local/bin/hntfy" --version) == 'Hntfy 0.2.0' ]]
+
 # The official key is the default. The fixtures use a separate signing key.
 reject 'Installer signature verification failed' env -u HNTFY_PUBLIC_KEY bash install.sh
 # Exercise the installer as it is invoked by the README command.
@@ -146,12 +156,12 @@ mv -- "$scratch/good-installer" "$scratch/0.2.0/install.sh"
 now=$(date -u +%s)
 sed -e "5c$((now - 8))" -e "6c$((now - 1))" "$scratch/good-channel" > "$channel/stable.meta"
 minisign -Sm "$channel/stable.meta" -s "$scratch/release.key"
-reject 'record has expired' bash packaging/install.sh --user --public-key "$key"
+reject 'record has expired' bash packaging/install.sh --check --public-key "$key"
 sed '7s/./0/g' "$scratch/good-channel" > "$channel/stable.meta"
 minisign -Sm "$channel/stable.meta" -s "$scratch/release.key"
 reject 'differs from the signed stable-channel record' bash packaging/install.sh --user --public-key "$key"
 cp -- "$scratch/good-channel" "$channel/stable.meta"
 cp -- "$scratch/good-channel.minisig" "$channel/stable.meta.minisig"
 printf '\n# changed\n' >> "$channel/stable.meta"
-reject 'Stable-channel signature verification failed' bash packaging/install.sh --user --public-key "$key"
+reject 'Stable-channel signature verification failed' bash packaging/install.sh --check --public-key "$key"
 printf 'Verified signed installs, repairs, updates, downgrade refusal, and stable-channel freshness.\n'

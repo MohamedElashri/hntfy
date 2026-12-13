@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Added **About Hntfy** and **Check for Updates…** to the main menu.
+- Per-user installations can install signed updates and restart from the About dialog. System packages update through the package manager.
+
 ## 0.1.1
 
 - Set a default ntfy server and manage self-hosted profiles with shared tokens and private CAs.

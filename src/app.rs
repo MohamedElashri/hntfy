@@ -19,9 +19,10 @@ use futures_util::lock::Mutex;
 use gio::ApplicationHoldGuard;
 use glib::variant::{StaticVariantType, ToVariant};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashSet,
     future::Future,
+    path::PathBuf,
     rc::Rc,
     time::Duration,
 };
@@ -52,6 +53,7 @@ pub struct App {
     trust: Rc<TrustCache>,
     pub composer: RefCell<Option<Rc<Composer>>>,
     view: RefCell<Option<Rc<View>>>,
+    about: OnceCell<Rc<dialogs::About>>,
     starting: Cell<bool>,
     pending_message: RefCell<Option<(String, String)>>,
     publisher: Publisher,
@@ -61,6 +63,7 @@ pub struct App {
     signal_sources: RefCell<Vec<glib::SourceId>>,
     operations: Cell<usize>,
     quit_requested: Cell<bool>,
+    restart_after_quit: Cell<Option<PathBuf>>,
     quitting: Cell<bool>,
     terminating: Cell<bool>,
     history_failures: Cell<u32>,
@@ -98,6 +101,7 @@ impl App {
             subscriptions: Rc::new(Supervisor::new(trust.clone())),
             trust,
             view: RefCell::default(),
+            about: OnceCell::new(),
             starting: Cell::new(true),
             pending_message: RefCell::default(),
             composer: RefCell::default(),
@@ -108,6 +112,7 @@ impl App {
             signal_sources: RefCell::default(),
             operations: Cell::new(0),
             quit_requested: Cell::new(false),
+            restart_after_quit: Cell::new(None),
             quitting: Cell::new(false),
             terminating: Cell::new(false),
             history_failures: Cell::new(0),
@@ -302,6 +307,8 @@ impl App {
             }
         });
         self.action("test-notification", None, |app, _| app.test_notification());
+        self.action("about", None, |app, _| app.show_about(false));
+        self.action("check-updates", None, |app, _| app.show_about(true));
         self.action("quit", None, |app, _| app.request_quit());
         self.action(
             "open-link",
@@ -397,6 +404,13 @@ impl App {
 
     pub fn starting(&self) -> bool {
         self.starting.get()
+    }
+
+    fn show_about(self: &Rc<Self>, check: bool) {
+        let view = self.ensure_window();
+        self.about
+            .get_or_init(|| dialogs::About::new(self))
+            .present(&view.window, check);
     }
 
     fn open_message(self: &Rc<Self>, id: String, message: String) {
@@ -513,7 +527,7 @@ impl App {
             let success = operation.await;
             app.operations.set(app.operations.get() - 1);
             if !success {
-                app.quit_requested.set(false);
+                app.cancel_quit();
             }
             if app.quit_requested.get() && !app.quitting.get() && app.operations.get() == 0 {
                 app.finish_quit();
@@ -1466,6 +1480,22 @@ impl App {
             else { "Some local data could not be deleted. Hntfy will retry." });
     }
 
+    pub fn request_restart(self: &Rc<Self>, executable: PathBuf) {
+        if !self.quit_requested.get() {
+            self.restart_after_quit.set(Some(executable));
+            self.request_quit();
+        }
+    }
+
+    pub fn take_restart(&self) -> Option<PathBuf> {
+        self.restart_after_quit.take()
+    }
+
+    fn cancel_quit(&self) {
+        self.quit_requested.set(false);
+        self.restart_after_quit.take();
+    }
+
     fn request_quit(self: &Rc<Self>) {
         if self.quit_requested.replace(true) {
             return;
@@ -1490,7 +1520,7 @@ impl App {
             if let Some(composer) = composer
                 && !composer.ask_close().await
             {
-                app.quit_requested.set(false);
+                app.cancel_quit();
                 return;
             }
             if app.quitting.get() {
@@ -1517,7 +1547,7 @@ impl App {
                             return;
                         }
                         app.quitting.set(false);
-                        app.quit_requested.set(false);
+                        app.cancel_quit();
                         app.start_subscriptions();
                         app.retry_cleanup();
                         app.schedule_history(Duration::from_secs(5));
@@ -1543,6 +1573,7 @@ impl App {
         if self.terminating.replace(true) {
             return;
         }
+        self.restart_after_quit.take();
         self.quit_requested.set(true);
         self.stop_waiting();
         self.stop_connections();

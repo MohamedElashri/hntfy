@@ -16,6 +16,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod about;
+pub use about::About;
+
 struct Form {
     dialog: adw::Dialog,
     content: gtk::Box,

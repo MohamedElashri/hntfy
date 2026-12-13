@@ -300,10 +300,14 @@ impl View {
             ("Servers", "app.servers"),
             ("Preferences", "app.preferences"),
             ("Test notification", "app.test-notification"),
-            ("Quit", "app.quit"),
         ] {
             menu.append(Some(title), Some(action));
         }
+        let app_menu = gio::Menu::new();
+        app_menu.append(Some("Check for Updates…"), Some("app.check-updates"));
+        app_menu.append(Some("About Hntfy"), Some("app.about"));
+        menu.append_section(None, &app_menu);
+        menu.append(Some("Quit"), Some("app.quit"));
         header.pack_end(
             &gtk::MenuButton::builder()
                 .icon_name("open-menu-symbolic")

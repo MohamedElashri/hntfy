@@ -5,11 +5,15 @@ umask 077
 
 usage() {
     cat <<'EOF'
-Usage: bash install.sh (--user | --system) --public-key KEY [--version VERSION] [--offline DIR]
+Usage: bash install.sh --check --public-key KEY
+       bash install.sh (--user | --system) --public-key KEY [--version VERSION] [--offline DIR]
+       bash install.sh (--user | --system) --public-key KEY --expect-version VERSION
 Install or update Hntfy. Verify the detached installer signature before running this script.
 KEY is the independently trusted Minisign public-key string.
 --user installs under ~/.local without root. --system uses the distro package manager as root.
 --version selects an exact stable release and is required with --offline DIR.
+--check prints the version from the signed stable channel without installing.
+--expect-version requires the signed channel to still point to the selected update.
 Without --version, the installer requires a fresh signed stable-channel record.
 EOF
 }
@@ -20,20 +24,25 @@ valid_version() { [[ $1 =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]
 scope=''
 public_key=''
 requested=''
+expected_version=''
 offline=''
 while (($#)); do
     case $1 in
-        --user|--system)
+        --user|--system|--check)
             [[ -z $scope ]] || die 'Choose one install scope.'
             scope=$1
             ;;
-        --public-key|--version|--offline)
+        --public-key|--version|--offline|--expect-version)
             if (($# < 2)) || [[ -z $2 || $2 == --* ]]; then
                 die "$1 requires a value."
             fi
             case $1 in
                 --public-key) public_key=$2 ;;
-                --version) requested=${2#v} ;;
+                --version|--expect-version)
+                    candidate=${2#v}
+                    valid_version "$candidate" || die 'Expected a stable version such as 0.1.0.'
+                    if [[ $1 == --version ]]; then requested=$candidate; else expected_version=$candidate; fi
+                    ;;
                 --offline) offline=$(realpath -e -- "$2") || die "Could not open $2." ;;
             esac
             shift
@@ -45,7 +54,12 @@ while (($#)); do
 done
 [[ -n $scope ]] || { usage >&2; exit 2; }
 [[ $public_key =~ ^[A-Za-z0-9+/]{55}[A-Za-z0-9+/=]$ ]] || die 'Supply the trusted Minisign public key with --public-key.'
-[[ -z $requested ]] || valid_version "$requested" || die 'Expected a stable version such as 0.1.0.'
+if [[ $scope == --check && ( -n $requested || -n $expected_version || -n $offline ) ]]; then
+    die 'Update checks use the signed stable channel.'
+fi
+if [[ -n $expected_version && ( -n $requested || -n $offline ) ]]; then
+    die 'An expected update version requires the signed stable channel.'
+fi
 [[ -z $offline || -d $offline ]] || die 'The offline asset path must be a directory.'
 if [[ -n $offline && -z $requested ]]; then
     die 'Offline installs require an independently selected --version.'
@@ -59,7 +73,7 @@ esac
 if [[ $scope == --user ]]; then
     ((EUID != 0)) || die 'Run --user as the desktop user.'
     format=tar.gz
-else
+elif [[ $scope == --system ]]; then
     ((EUID == 0)) || die 'Run the verified installer with sudo for --system.'
     if command -v apt-get >/dev/null && command -v dpkg-query >/dev/null; then
         format=deb
@@ -71,7 +85,9 @@ else
         die 'System installs require APT, DNF, or pacman.'
     fi
 fi
-for tool in minisign sha256sum flock; do
+tools=(minisign)
+if [[ $scope != --check ]]; then tools+=(sha256sum flock); fi
+for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || die "Install $tool with your package manager first."
 done
 
@@ -158,6 +174,12 @@ if [[ -z $selected_version ]]; then
     fi
     ((expires > now)) || die 'The signed stable-channel record has expired. Verify the current version with the maintainers.'
 fi
+if [[ $scope == --check ]]; then
+    printf '%s\n' "$selected_version"
+    exit 0
+fi
+[[ -z $expected_version || $expected_version == "$selected_version" ]] \
+    || die 'The available update changed. Check for updates again.'
 download_url="$base_url/download/v$selected_version"
 download SHA256SUMS "$download_url"
 download SHA256SUMS.minisig "$download_url"
