@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3
+
+- Added a system tray icon with **Open Hntfy** and **Quit** on panels that support StatusNotifierItem.
+- With **Keep running after closing** enabled, Hntfy keeps receiving notifications while the inbox is closed. Use `hntfy --background` to start in the tray.
+- Added GNOME Shell setup instructions for AppIndicator support.
+
 ## 0.1.2
 
 - Added **About Hntfy** and **Check for Updates…** to the main menu.

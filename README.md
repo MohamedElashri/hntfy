@@ -34,6 +34,14 @@ For a direct download, choose a DEB, RPM, Arch Linux package, or tarball from th
 
 Open Hntfy and press <kbd>Ctrl</kbd>+<kbd>N</kbd>. Paste your ntfy topic URL and select **Subscribe**. For a private topic, open **Authentication** and enter your credentials before subscribing. Turn on **Import cached messages** to include earlier messages still held by the server.
 
+## System tray
+
+Hntfy adds an icon to panels that support StatusNotifierItem, including the KDE Plasma system tray and the Xfce Notification Area.
+
+> On **GNOME Shell**, install [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/) if needed, then enable it in the Extensions app.
+
+Use **Open Hntfy** in the tray menu to reopen the inbox or **Quit** to stop Hntfy. With **Keep running after closing** enabled in Preferences, Hntfy keeps receiving notifications when you close the window. Run `hntfy --background` to start with the window closed. You can also reopen Hntfy from the application launcher.
+
 ## License
 
 [GNU General Public License v3.0 only](LICENSE)

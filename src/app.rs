@@ -11,6 +11,7 @@ use crate::{
     store::{Cleanup, Profile, ReadChange, Storage},
     subscriptions::{Status, Supervisor},
     transport::{self, PublishError, Publisher, ReplayNotice, Target, TrustCache},
+    tray::{self, Tray},
     window::View,
 };
 use adw::prelude::*;
@@ -60,6 +61,7 @@ pub struct App {
     publishing: RefCell<Option<gio::Cancellable>>,
     background: RefCell<Option<ApplicationHoldGuard>>,
     background_requested: Cell<bool>,
+    tray: RefCell<Option<Tray>>,
     signal_sources: RefCell<Vec<glib::SourceId>>,
     operations: Cell<usize>,
     quit_requested: Cell<bool>,
@@ -109,6 +111,7 @@ impl App {
             publishing: RefCell::default(),
             background: RefCell::default(),
             background_requested: Cell::new(false),
+            tray: RefCell::default(),
             signal_sources: RefCell::default(),
             operations: Cell::new(0),
             quit_requested: Cell::new(false),
@@ -158,6 +161,7 @@ impl App {
                     gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
                 );
             }
+            app.start_tray();
             let hold = app.gtk.hold();
             glib::spawn_future_local(async move {
                 let _hold = hold;
@@ -214,6 +218,7 @@ impl App {
         let weak = Rc::downgrade(self);
         self.gtk.connect_shutdown(move |_| {
             if let Some(app) = weak.upgrade() {
+                app.tray.take();
                 app.stop_connections();
                 for source in app.signal_sources.take() {
                     source.remove();
@@ -426,7 +431,14 @@ impl App {
     }
 
     fn ensure_window(self: &Rc<Self>) -> Rc<View> {
+        self.ensure_window_with_token(None)
+    }
+
+    fn ensure_window_with_token(self: &Rc<Self>, token: Option<&str>) -> Rc<View> {
         if let Some(view) = self.view() {
+            if let Some(token) = token {
+                view.window.set_startup_id(token);
+            }
             view.window.present();
             return view;
         }
@@ -480,8 +492,31 @@ impl App {
             self.cleanup_warning();
             self.retry_cleanup();
         }
+        if let Some(token) = token {
+            view.window.set_startup_id(token);
+        }
         view.window.present();
         view
+    }
+
+    fn start_tray(self: &Rc<Self>) {
+        let Some(connection) = self.gtk.dbus_connection() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        match Tray::new(connection, move |action| {
+            let Some(app) = weak.upgrade() else { return };
+            match action {
+                tray::Action::Open(token) if !app.quitting.get() => {
+                    app.ensure_window_with_token(token.as_deref());
+                }
+                tray::Action::Quit => app.request_quit(),
+                _ => {}
+            }
+        }) {
+            Ok(tray) => *self.tray.borrow_mut() = Some(tray),
+            Err(error) => eprintln!("Could not start the Hntfy system tray icon: {error}"),
+        }
     }
 
     pub fn toast(&self, message: &str) {

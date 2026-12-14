@@ -10,6 +10,7 @@ mod servers;
 mod store;
 mod subscriptions;
 mod transport;
+mod tray;
 mod updates;
 mod widgets;
 mod window;
